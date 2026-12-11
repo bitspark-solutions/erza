@@ -1,0 +1,22 @@
+[package]
+name = "erza-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "erza"
+path = "src/main.rs"
+
+[dependencies]
+erza-core = { path = "../../crates/erza-core" }
+erza-llm = { path = "../../crates/erza-llm" }
+erza-tools = { path = "../../crates/erza-tools" }
+erza-storage = { path = "../../crates/erza-storage" }
+erza-agent = { path = "../../crates/erza-agent" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

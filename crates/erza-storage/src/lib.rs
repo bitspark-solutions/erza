@@ -1,0 +1,10 @@
+//! SQLite persistence: profiles, sessions, messages, tool calls, usage, memory.
+//! Synchronous rusqlite behind a Mutex (see ADR-0002); WAL mode, foreign keys on.
+
+pub mod db;
+pub mod memory;
+pub mod sessions;
+
+pub use db::{Storage, StorageError};
+pub use memory::MemoryItem;
+pub use sessions::SessionMeta;

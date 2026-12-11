@@ -1,0 +1,42 @@
+# Infrastructure discovery (Phase 0)
+
+## What was measured (this development machine, 2026-12-11)
+
+| Item | Value |
+|---|---|
+| OS | Windows 11 Pro 10.0.26300 |
+| CPU | AMD Ryzen 9 8945HX (16 threads) |
+| RAM | 31.1 GiB total, ~8.4 GiB free at measurement |
+| Disk C: | 157.9 GiB free / 794.9 GiB used |
+| Rust | rustc/cargo 1.100.0 (stable channel pinned via `rust-toolchain.toml`) |
+| Python / Node | 3.11.15 / v24.15.0 (Hermes reference only; Erza runtime needs neither) |
+| crates.io | reachable (`cargo search` succeeded); versions resolved at build time |
+
+## VPS status: NOT INSPECTED (explicit unknown)
+
+No VPS host, credentials, or access path were provided in this environment, so
+nothing here claims VPS facts. Sana's deployment was likewise not inspected —
+only the non-interference design constraint is recorded: separate data dir,
+database, workspace, config, env vars, binary, and (future) service unit;
+Erza Milestone 1 opens **no network ports** (CLI only), so it cannot collide
+with Sana's listeners or reverse proxies.
+
+Before deploying to the VPS, run read-only checks and record results here:
+
+```bash
+cat /etc/os-release; uname -m; nproc; free -h; df -h
+rustc --version; cargo --version            # else: rustup toolchain install stable
+ss -tlnp                                      # port usage (expect no Erza conflicts)
+systemctl list-units --type=service | head   # process manager in use
+ls -la ~/.local/share/erza 2>/dev/null || echo "no existing Erza data dir"
+```
+
+## Resource budget design
+
+- Single static-ish binary (rustls, bundled SQLite): no sidecar services,
+  no separate DB server, no Python/Node runtime.
+- SQLite WAL with one file; expected DB growth is the conversation log only.
+- Context budgeting + top-k memory retrieval keep per-turn tokens bounded;
+  usage is recorded per completion (`usage_records`) for cost visibility.
+- Deployment: copy release binary + `erza init` a dedicated data dir per
+  profile; Phase 9 adds `scripts/erza.service` (systemd template already in repo).

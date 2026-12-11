@@ -1,0 +1,31 @@
+# Erza Runtime service template (Phase 9 — daemon mode arrives later).
+# Milestone 1 is CLI-only; this unit is for the future long-running mode and
+# for keeping `erza chat`-style sessions supervised. It deliberately runs as
+# its own user with its own data dir, independent of any other agent service.
+#
+# Install (on the VPS, after Phase 0 inspection):
+#   sudo useradd --system --home /var/lib/erza erza 2>/dev/null || true
+#   sudo cp scripts/erza.service /etc/systemd/system/erza.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now erza
+
+[Unit]
+Description=Erza Runtime (autonomous AI agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=erza
+Environment=ERZA_DATA_DIR=/var/lib/erza
+# API key is injected by the environment (e.g. EnvironmentFile with 0600 perms),
+# never written into this unit or the repo:
+# EnvironmentFile=/var/lib/erza/erza.env
+ExecStart=/usr/local/bin/erza doctor
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/erza
+
+[Install]
+WantedBy=multi-user.target

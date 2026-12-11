@@ -1,0 +1,30 @@
+# Example Erza Runtime configuration.
+# `erza init` generates a config like this in the profile data dir.
+# The API key itself is NEVER stored here — only the name of the env var
+# that holds it (provider.api_key_env).
+
+[agent]
+name = "Erza"
+profile_id = "erza"
+soul_path = "profiles/erza/SOUL.md"
+
+[provider]
+name = "openai-compatible"          # or "mock" for offline demos/tests
+base_url = "https://openrouter.ai/api/v1"
+model = "openai/gpt-4o-mini"
+api_key_env = "ERZA_API_KEY"
+timeout_secs = 120
+max_tokens = 4096
+# temperature = 0.7
+streaming = true
+
+[runtime]
+data_dir = "/var/lib/erza"         # adjusted automatically by `erza init`
+workspace = "/var/lib/erza/workspace"
+max_turns = 12
+max_tool_calls_per_turn = 16
+allow_write_tools = false          # keep false until approvals are configured
+context_token_budget = 24000
+
+[logging]
+level = "info"

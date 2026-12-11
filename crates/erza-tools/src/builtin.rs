@@ -1,0 +1,505 @@
+//! Built-in filesystem tools, jailed to the workspace.
+//!
+//! Path safety: every path is resolved against the canonical workspace root;
+//! existing paths are canonicalized (resolving symlinks) and must remain inside.
+//! New files resolve their parent directory the same way. Secret-bearing files
+//! (`.env`, key material, credential stores) are never readable by tools.
+
+use crate::registry::{Permission, Tool, ToolContext, ToolOutput, ToolRegistry};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const MAX_READ_BYTES: usize = 256 * 1024;
+const MAX_WALK_ENTRIES: usize = 20_000;
+const MAX_SEARCH_RESULTS: usize = 50;
+
+/// Filenames (or path components) that tools may never read or write.
+fn is_secret_path(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower == "id_rsa"
+        || lower == "id_ed25519"
+        || lower.contains("credentials")
+        || lower == "secrets.toml"
+}
+
+fn canonical_workspace(ctx: &ToolContext) -> Result<PathBuf, ToolOutput> {
+    std::fs::canonicalize(&ctx.workspace).map_err(|e| {
+        ToolOutput::error(format!(
+            "workspace {} unavailable: {e}",
+            ctx.workspace.display()
+        ))
+    })
+}
+
+/// Resolve `user_path` inside the workspace. `must_exist` canonicalizes the full
+/// path; otherwise the parent is canonicalized and the file name appended.
+fn resolve(ctx: &ToolContext, user_path: &str, must_exist: bool) -> Result<PathBuf, ToolOutput> {
+    if is_secret_path(Path::new(user_path)) {
+        return Err(ToolOutput::error(format!(
+            "access to secret-bearing file '{user_path}' is denied"
+        )));
+    }
+    let ws = canonical_workspace(ctx)?;
+    let candidate = if Path::new(user_path).is_absolute() {
+        PathBuf::from(user_path)
+    } else {
+        ws.join(user_path)
+    };
+    let resolved = if must_exist {
+        std::fs::canonicalize(&candidate).map_err(|e| {
+            ToolOutput::error(format!(
+                "path '{}' cannot be resolved: {e}",
+                candidate.display()
+            ))
+        })?
+    } else {
+        let parent = candidate.parent().unwrap_or(&ws).to_path_buf();
+        let canon_parent = std::fs::canonicalize(&parent).map_err(|e| {
+            ToolOutput::error(format!(
+                "parent directory '{}' cannot be resolved: {e}",
+                parent.display()
+            ))
+        })?;
+        match candidate.file_name() {
+            Some(file) => canon_parent.join(file),
+            None => canon_parent,
+        }
+    };
+    if !resolved.starts_with(&ws) {
+        return Err(ToolOutput::error(format!(
+            "path traversal denied: '{}' resolves outside the workspace",
+            candidate.display()
+        )));
+    }
+    if is_secret_path(&resolved) {
+        return Err(ToolOutput::error("access to secret-bearing file is denied"));
+    }
+    Ok(resolved)
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+// ---- list_directory ----
+
+pub struct ListDirectory;
+#[async_trait]
+impl Tool for ListDirectory {
+    fn name(&self) -> &str {
+        "list_directory"
+    }
+    fn description(&self) -> &str {
+        "List entries of a directory inside the workspace. Path defaults to the workspace root."
+    }
+    fn input_schema(&self) -> Value {
+        schema(serde_json::json!({ "path": { "type": "string" } }), &[])
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let rel = arg_str(args, "path").unwrap_or(".");
+        let dir = match resolve(ctx, rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if !dir.is_dir() {
+            return ToolOutput::error(format!("'{}' is not a directory", dir.display()));
+        }
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut names: Vec<String> = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let suffix = if entry.path().is_dir() { "/" } else { "" };
+                    names.push(format!("{name}{suffix}"));
+                }
+                names.sort();
+                ToolOutput::ok(names.join("\n"))
+            }
+            Err(e) => ToolOutput::error(format!("cannot list '{rel}': {e}")),
+        }
+    }
+}
+
+// ---- read_file ----
+
+pub struct ReadFile;
+#[async_trait]
+impl Tool for ReadFile {
+    fn name(&self) -> &str {
+        "read_file"
+    }
+    fn description(&self) -> &str {
+        "Read a UTF-8 text file inside the workspace (max 256 KiB returned)."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({ "path": { "type": "string" } }),
+            &["path"],
+        )
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(rel) = arg_str(args, "path") else {
+            return ToolOutput::error("missing required argument: path");
+        };
+        let path = match resolve(ctx, rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if !path.is_file() {
+            return ToolOutput::error(format!("'{rel}' is not a file"));
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let truncated = bytes.len() > MAX_READ_BYTES;
+                let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
+                let text = String::from_utf8_lossy(slice).into_owned();
+                if truncated {
+                    ToolOutput::ok(format!(
+                        "{text}\n[truncated: file exceeds {MAX_READ_BYTES} bytes]"
+                    ))
+                } else {
+                    ToolOutput::ok(text)
+                }
+            }
+            Err(e) => ToolOutput::error(format!("cannot read '{rel}': {e}")),
+        }
+    }
+}
+
+// ---- search_files ----
+
+pub struct SearchFiles;
+#[async_trait]
+impl Tool for SearchFiles {
+    fn name(&self) -> &str {
+        "search_files"
+    }
+    fn description(&self) -> &str {
+        "Search text files in the workspace for a literal string. Returns matching path:line entries."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({ "query": { "type": "string" }, "path": { "type": "string" } }),
+            &["query"],
+        )
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(query) = arg_str(args, "query") else {
+            return ToolOutput::error("missing required argument: query");
+        };
+        let rel = arg_str(args, "path").unwrap_or(".");
+        let root = match resolve(ctx, rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let mut hits = Vec::new();
+        let mut visited = 0usize;
+        walk(&root, &mut |path| {
+            visited += 1;
+            if visited > MAX_WALK_ENTRIES
+                || hits.len() >= MAX_SEARCH_RESULTS
+                || is_secret_path(path)
+            {
+                return;
+            }
+            if !path.is_file() {
+                return;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                return;
+            };
+            if bytes.len() > MAX_READ_BYTES || bytes.contains(&0) {
+                return; // skip large/binary files
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            for (i, line) in text.lines().enumerate() {
+                if line.contains(query) {
+                    hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+                    if hits.len() >= MAX_SEARCH_RESULTS {
+                        break;
+                    }
+                }
+            }
+        });
+        if hits.is_empty() {
+            ToolOutput::ok(format!("no matches for '{query}'"))
+        } else {
+            ToolOutput::ok(hits.join("\n"))
+        }
+    }
+}
+
+fn walk<F: FnMut(&Path)>(root: &Path, f: &mut F) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // symlink_metadata: never follow symlinked dirs out of the workspace
+            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+            if is_symlink {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                f(&path);
+            }
+        }
+    }
+}
+
+// ---- read_file_metadata ----
+
+pub struct ReadFileMetadata;
+#[async_trait]
+impl Tool for ReadFileMetadata {
+    fn name(&self) -> &str {
+        "read_file_metadata"
+    }
+    fn description(&self) -> &str {
+        "Get size, modification time, and type of a workspace path."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({ "path": { "type": "string" } }),
+            &["path"],
+        )
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(rel) = arg_str(args, "path") else {
+            return ToolOutput::error("missing required argument: path");
+        };
+        let path = match resolve(ctx, rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match std::fs::metadata(&path) {
+            Ok(md) => {
+                let kind = if md.is_dir() {
+                    "directory"
+                } else if md.is_file() {
+                    "file"
+                } else {
+                    "other"
+                };
+                let modified = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs().to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                ToolOutput::ok(format!(
+                    "path: {}\nkind: {}\nsize_bytes: {}\nmodified_epoch_secs: {}",
+                    path.display(),
+                    kind,
+                    md.len(),
+                    modified
+                ))
+            }
+            Err(e) => ToolOutput::error(format!("cannot stat '{rel}': {e}")),
+        }
+    }
+}
+
+// ---- write_file ----
+
+pub struct WriteFile;
+#[async_trait]
+impl Tool for WriteFile {
+    fn name(&self) -> &str {
+        "write_file"
+    }
+    fn description(&self) -> &str {
+        "Write UTF-8 content to a file inside the workspace, creating or overwriting it. Requires write permission."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({ "path": { "type": "string" }, "content": { "type": "string" } }),
+            &["path", "content"],
+        )
+    }
+    fn required_permission(&self) -> Permission {
+        Permission::Write
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let (Some(rel), Some(content)) = (arg_str(args, "path"), arg_str(args, "content")) else {
+            return ToolOutput::error("missing required arguments: path and content");
+        };
+        let path = match resolve(ctx, rel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match std::fs::write(&path, content) {
+            Ok(()) => ToolOutput::ok(format!("wrote {} bytes to {rel}", content.len())),
+            Err(e) => ToolOutput::error(format!("cannot write '{rel}': {e}")),
+        }
+    }
+}
+
+// ---- apply_patch ----
+
+pub struct ApplyPatch;
+#[async_trait]
+impl Tool for ApplyPatch {
+    fn name(&self) -> &str {
+        "apply_patch"
+    }
+    fn description(&self) -> &str {
+        "Replace exactly one occurrence of old_string with new_string in a workspace file. Requires write permission."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({
+                "path": { "type": "string" },
+                "old_string": { "type": "string" },
+                "new_string": { "type": "string" },
+            }),
+            &["path", "old_string", "new_string"],
+        )
+    }
+    fn required_permission(&self) -> Permission {
+        Permission::Write
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let (Some(rel), Some(old), Some(new)) = (
+            arg_str(args, "path"),
+            arg_str(args, "old_string"),
+            arg_str(args, "new_string"),
+        ) else {
+            return ToolOutput::error("missing required arguments: path, old_string, new_string");
+        };
+        if old.is_empty() {
+            return ToolOutput::error("old_string must not be empty");
+        }
+        let path = match resolve(ctx, rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let Ok(original) = std::fs::read_to_string(&path) else {
+            return ToolOutput::error(format!("'{rel}' is not readable UTF-8 text"));
+        };
+        let occurrences = original.matches(old).count();
+        if occurrences == 0 {
+            return ToolOutput::error(format!("old_string not found in '{rel}'"));
+        }
+        if occurrences > 1 {
+            return ToolOutput::error(format!(
+                "old_string occurs {occurrences} times in '{rel}'; patch is ambiguous"
+            ));
+        }
+        let patched = original.replacen(old, new, 1);
+        match std::fs::write(&path, patched) {
+            Ok(()) => ToolOutput::ok(format!("patched '{rel}'")),
+            Err(e) => ToolOutput::error(format!("cannot write '{rel}': {e}")),
+        }
+    }
+}
+
+/// Registry with all built-in tools.
+pub fn default_registry() -> ToolRegistry {
+    let mut r = ToolRegistry::new();
+    r.register(Arc::new(ListDirectory));
+    r.register(Arc::new(ReadFile));
+    r.register(Arc::new(SearchFiles));
+    r.register(Arc::new(ReadFileMetadata));
+    r.register(Arc::new(WriteFile));
+    r.register(Arc::new(ApplyPatch));
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_ctx() -> (ToolContext, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("erza-tools-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        (ToolContext::new(dir.clone(), true), dir)
+    }
+
+    #[tokio::test]
+    async fn traversal_is_denied() {
+        let (ctx, dir) = test_ctx();
+        let out = ReadFile
+            .execute(&json!({"path": "../outside.txt"}), &ctx)
+            .await;
+        assert!(out.is_error, "expected denial, got: {}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn secret_files_are_denied() {
+        let (ctx, dir) = test_ctx();
+        std::fs::write(dir.join(".env"), "KEY=should-not-leak").unwrap();
+        let out = ReadFile.execute(&json!({"path": ".env"}), &ctx).await;
+        assert!(out.is_error);
+        assert!(!out.content.contains("should-not-leak"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_then_patch_round_trip() {
+        let (ctx, dir) = test_ctx();
+        let w = WriteFile
+            .execute(&json!({"path":"sub/a.txt","content":"hello world"}), &ctx)
+            .await;
+        assert!(!w.is_error, "{}", w.content);
+        let p = ApplyPatch
+            .execute(
+                &json!({"path":"sub/a.txt","old_string":"world","new_string":"erza"}),
+                &ctx,
+            )
+            .await;
+        assert!(!p.is_error, "{}", p.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/a.txt")).unwrap(),
+            "hello erza"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_requires_permission_at_dispatch() {
+        let (_, dir) = test_ctx();
+        let readonly = ToolContext::new(dir.clone(), false);
+        let reg = default_registry();
+        let out = reg
+            .dispatch(
+                "write_file",
+                &json!({"path":"x.txt","content":"nope"}),
+                &readonly,
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("permission denied"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

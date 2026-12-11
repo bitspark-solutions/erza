@@ -1,0 +1,9 @@
+/target
+**/*.db
+**/*.db-wal
+**/*.db-shm
+.env
+config.toml
+*.log
+data/
+workspace/data/
