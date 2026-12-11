@@ -1,7 +1,7 @@
-# Erza Runtime service template (Phase 9 — daemon mode arrives later).
-# Milestone 1 is CLI-only; this unit is for the future long-running mode and
-# for keeping `erza chat`-style sessions supervised. It deliberately runs as
-# its own user with its own data dir, independent of any other agent service.
+# Erza Runtime service template (Phase 9 daemon, loopback-only HTTP API).
+# Runs as its own user with its own data dir, independent of any other agent
+# service on the host (e.g. Sana). The daemon binds 127.0.0.1 only — put it
+# behind an authenticated reverse proxy if remote access is ever required.
 #
 # Install (on the VPS, after Phase 0 inspection):
 #   sudo useradd --system --home /var/lib/erza erza 2>/dev/null || true
@@ -20,7 +20,7 @@ Environment=ERZA_DATA_DIR=/var/lib/erza
 # API key is injected by the environment (e.g. EnvironmentFile with 0600 perms),
 # never written into this unit or the repo:
 # EnvironmentFile=/var/lib/erza/erza.env
-ExecStart=/usr/local/bin/erza doctor
+ExecStart=/usr/local/bin/erza daemon
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

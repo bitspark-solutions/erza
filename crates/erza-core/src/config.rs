@@ -68,6 +68,19 @@ pub struct RuntimeConfig {
     /// Approximate token budget for history sent to the model each turn.
     #[serde(default = "default_context_budget")]
     pub context_token_budget: usize,
+    /// Daemon bind address (loopback only, enforced). Phase 9.
+    #[serde(default = "default_daemon_addr")]
+    pub daemon_addr: String,
+    /// Env var holding the daemon API token (never the token itself).
+    #[serde(default = "default_daemon_token_env")]
+    pub daemon_token_env: String,
+}
+
+fn default_daemon_addr() -> String {
+    "127.0.0.1:4319".to_string()
+}
+fn default_daemon_token_env() -> String {
+    "ERZA_DAEMON_TOKEN".to_string()
 }
 
 fn default_max_turns() -> usize {
@@ -164,6 +177,8 @@ impl Config {
                 allow_write_tools: false,
                 approval_mode: default_approval_mode(),
                 context_token_budget: default_context_budget(),
+                daemon_addr: default_daemon_addr(),
+                daemon_token_env: default_daemon_token_env(),
             },
             logging: LoggingConfig::default(),
             config_dir: data_dir,
@@ -239,6 +254,19 @@ impl Config {
         if self.runtime.max_turns == 0 {
             return Err(CoreError::Config("runtime.max_turns must be >= 1".into()));
         }
+        // Daemon must stay on loopback (no unauthenticated network API, spec §7.9).
+        match self.runtime.daemon_addr.parse::<std::net::SocketAddr>() {
+            Ok(addr) if addr.ip().is_loopback() => {}
+            Ok(addr) => return Err(CoreError::Config(format!(
+                "runtime.daemon_addr {addr} is not loopback; Erza daemon must bind loopback only"
+            ))),
+            Err(e) => {
+                return Err(CoreError::Config(format!(
+                    "runtime.daemon_addr '{}' is invalid: {e}",
+                    self.runtime.daemon_addr
+                )))
+            }
+        }
         if !matches!(self.runtime.approval_mode.as_str(), "deny" | "prompt") {
             return Err(CoreError::Config(format!(
                 "runtime.approval_mode must be 'deny' or 'prompt', got '{}'",
@@ -265,6 +293,14 @@ impl Config {
         self.runtime.data_dir.join("skills")
     }
 
+    /// Resolve the daemon token from its env var. Never persisted or printed.
+    pub fn daemon_token(&self) -> Option<String> {
+        match std::env::var(&self.runtime.daemon_token_env) {
+            Ok(v) if !v.trim().is_empty() => Some(v),
+            _ => None,
+        }
+    }
+
     /// Resolve the configured API key from its environment variable. Never persisted.
     pub fn api_key(&self) -> Option<String> {
         match std::env::var(&self.provider.api_key_env) {
@@ -276,7 +312,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={}\nmax_turns: {} streaming: {}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} daemon_addr={} daemon_auth={}\nmax_turns: {} streaming: {}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -288,6 +324,8 @@ impl Config {
             self.runtime.data_dir.display(),
             self.runtime.allow_write_tools,
             self.runtime.approval_mode,
+            self.runtime.daemon_addr,
+            self.daemon_token().is_some(),
             self.runtime.max_turns,
             self.provider.streaming,
         )

@@ -64,6 +64,15 @@ enum Command {
         #[arg(long)]
         no_stream: bool,
     },
+    /// Run the long-running daemon: loopback-only HTTP API (Phase 9).
+    Daemon {
+        /// Override bind address (must be loopback, e.g. 127.0.0.1:4319).
+        #[arg(long)]
+        addr: Option<String>,
+        /// Override port (keeps the configured loopback IP).
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// Session management.
     Session {
         #[command(subcommand)]
@@ -272,6 +281,7 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
         Command::Chat { session, no_stream } => {
             cmd_chat(config_path.as_deref(), session, no_stream).await
         }
+        Command::Daemon { addr, port } => cmd_daemon(config_path.as_deref(), addr, port).await,
         Command::Session { action } => cmd_session(config_path.as_deref(), action),
         Command::Memory { action } => cmd_memory(config_path.as_deref(), action),
         Command::Usage => {
@@ -456,6 +466,16 @@ async fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
         },
         cfg.runtime.approval_mode
     );
+    println!(
+        "[PASS] daemon: bind {} (loopback enforced), token env {} {}",
+        cfg.runtime.daemon_addr,
+        cfg.runtime.daemon_token_env,
+        if cfg.daemon_token().is_some() {
+            "set"
+        } else {
+            "not set (unauthenticated loopback only)"
+        }
+    );
     if failures > 0 {
         return Err(anyhow!("doctor found {failures} failing check(s)"));
     }
@@ -607,6 +627,223 @@ async fn cmd_chat(
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
+    Ok(())
+}
+
+// ---- Phase 9 daemon: loopback-only HTTP API with token auth ----
+
+struct DaemonState {
+    cfg: Config,
+    storage: Arc<Storage>,
+    agent: Arc<AgentLoop>,
+    token: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RunRequest {
+    session_id: Option<String>,
+    prompt: String,
+}
+
+type ApiResult = (
+    axum::http::StatusCode,
+    axum::response::Json<serde_json::Value>,
+);
+
+fn json_err(status: axum::http::StatusCode, msg: &str) -> ApiResult {
+    (
+        status,
+        axum::response::Json(serde_json::json!({ "error": msg })),
+    )
+}
+
+fn is_authorized(state: &DaemonState, headers: &axum::http::HeaderMap) -> bool {
+    match &state.token {
+        None => true, // loopback-only bind is the boundary when no token configured
+        Some(t) => headers
+            .get("x-erza-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == t),
+    }
+}
+
+async fn health(axum::extract::State(s): axum::extract::State<Arc<DaemonState>>) -> ApiResult {
+    let sessions = s
+        .storage
+        .list_sessions(&s.cfg.agent.profile_id)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let usage = s.storage.total_usage().unwrap_or_default();
+    (
+        axum::http::StatusCode::OK,
+        axum::response::Json(serde_json::json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "profile": s.cfg.agent.profile_id,
+            "auth": s.token.is_some(),
+            "sessions": sessions,
+            "total_tokens": usage.total_tokens,
+        })),
+    )
+}
+
+async fn list_sessions_handler(
+    axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    if !is_authorized(&s, &headers) {
+        return json_err(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing x-erza-token",
+        );
+    }
+    match s.storage.list_sessions(&s.cfg.agent.profile_id) {
+        Ok(list) => (
+            axum::http::StatusCode::OK,
+            axum::response::Json(serde_json::json!({
+                "sessions": list.iter().map(|x| serde_json::json!({
+                    "id": x.id, "title": x.title, "message_count": x.message_count, "updated_at": x.updated_at,
+                })).collect::<Vec<_>>(),
+            })),
+        ),
+        Err(e) => json_err(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ),
+    }
+}
+
+async fn run_prompt_handler(
+    axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
+    headers: axum::http::HeaderMap,
+    axum::response::Json(req): axum::response::Json<RunRequest>,
+) -> ApiResult {
+    if !is_authorized(&s, &headers) {
+        return json_err(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing x-erza-token",
+        );
+    }
+    if req.prompt.trim().is_empty() {
+        return json_err(axum::http::StatusCode::BAD_REQUEST, "prompt is empty");
+    }
+    let session_id = match req.session_id {
+        Some(id) => match s.storage.session_exists(&id) {
+            Ok(true) => id,
+            Ok(false) => return json_err(axum::http::StatusCode::NOT_FOUND, "session not found"),
+            Err(e) => {
+                return json_err(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    &e.to_string(),
+                )
+            }
+        },
+        None => {
+            let title: String = req.prompt.chars().take(60).collect();
+            match s.storage.create_session(&s.cfg.agent.profile_id, &title) {
+                Ok(id) => id,
+                Err(e) => {
+                    return json_err(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        &e.to_string(),
+                    )
+                }
+            }
+        }
+    };
+    match s.agent.run_turn(&session_id, &req.prompt, None, None).await {
+        Ok(out) => (
+            axum::http::StatusCode::OK,
+            axum::response::Json(serde_json::json!({
+                "session_id": session_id,
+                "final_text": out.final_text,
+                "turns_used": out.turns_used,
+                "tool_calls_made": out.tool_calls_made,
+                "usage": {
+                    "prompt_tokens": out.usage.prompt_tokens,
+                    "completion_tokens": out.usage.completion_tokens,
+                    "total_tokens": out.usage.total_tokens,
+                },
+            })),
+        ),
+        Err(e) => json_err(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await;
+    }
+}
+
+async fn cmd_daemon(
+    config_path: Option<&Path>,
+    addr: Option<String>,
+    port: Option<u16>,
+) -> Result<()> {
+    let mut cfg = load_config(config_path)?;
+    if let Some(a) = addr {
+        cfg.runtime.daemon_addr = a;
+    }
+    if let Some(p) = port {
+        let mut sa: std::net::SocketAddr = cfg
+            .runtime
+            .daemon_addr
+            .parse()
+            .map_err(|e| anyhow!("invalid daemon addr: {e}"))?;
+        sa.set_port(p);
+        cfg.runtime.daemon_addr = sa.to_string();
+    }
+    cfg.validate().map_err(|e| anyhow!(e))?;
+    init_tracing(&cfg);
+    let storage = open_storage(&cfg)?;
+    let agent = Arc::new(build_agent(&cfg, storage.clone(), true)?);
+    let token = cfg.daemon_token();
+    if token.is_none() {
+        eprintln!(
+            "[daemon] WARNING: no {} set — API is unauthenticated but bound to loopback {} only",
+            cfg.runtime.daemon_token_env, cfg.runtime.daemon_addr
+        );
+    }
+    let state = Arc::new(DaemonState {
+        cfg: cfg.clone(),
+        storage,
+        agent,
+        token,
+    });
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(health))
+        .route("/sessions", axum::routing::get(list_sessions_handler))
+        .route("/run", axum::routing::post(run_prompt_handler))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind(&cfg.runtime.daemon_addr)
+        .await
+        .with_context(|| format!("binding {}", cfg.runtime.daemon_addr))?;
+    println!(
+        "erza daemon listening on http://{} (loopback only)",
+        cfg.runtime.daemon_addr
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|e| anyhow!(e))?;
+    println!("erza daemon stopped (graceful shutdown)");
     Ok(())
 }
 

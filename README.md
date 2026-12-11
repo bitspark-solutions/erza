@@ -41,6 +41,17 @@ ERZA_API_KEY=sk-... ./target/release/erza run --prompt "Summarise the workspace"
 ./target/release/erza config show
 ```
 
+Long-running daemon (Phase 9) — loopback-only HTTP API with token auth:
+
+```bash
+export ERZA_DAEMON_TOKEN=...            # referenced by env-var name in config
+erza daemon                              # binds 127.0.0.1:4319 (config: runtime.daemon_addr)
+curl localhost:4319/health
+curl -H "x-erza-token: $ERZA_DAEMON_TOKEN" -H 'content-type: application/json' \
+     -d '{"prompt":"hello"}' localhost:4319/run
+curl -H "x-erza-token: $ERZA_DAEMON_TOKEN" localhost:4319/sessions
+```
+
 Resume a previous conversation any time:
 
 ```bash

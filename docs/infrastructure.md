@@ -14,12 +14,21 @@
 
 ## VPS status: NOT INSPECTED (explicit unknown)
 
-No VPS host, credentials, or access path were provided in this environment, so
-nothing here claims VPS facts. Sana's deployment was likewise not inspected —
-only the non-interference design constraint is recorded: separate data dir,
-database, workspace, config, env vars, binary, and (future) service unit;
-Erza Milestone 1 opens **no network ports** (CLI only), so it cannot collide
-with Sana's listeners or reverse proxies.
+Confirmed by the project owner (2026-12-11): **Sana already lives on the VPS**,
+and no real LLM API key is available right now. No VPS host/credentials/access
+path have been provided in this environment, so nothing here claims VPS facts
+and no deployment or live-provider test has been performed.
+
+Consequences already reflected in the roadmap:
+
+- Development continues **offline with the mock provider** (all tests pass
+  with zero network/credentials); the live-provider smoke test is deferred
+  until a key exists.
+- Sana's deployment was not inspected and must not be modified — only the
+  non-interference design constraint applies: separate data dir, database,
+  workspace, config, env vars, binary, and service unit for Erza.
+- Erza's daemon (Phase 9) binds **loopback only** with token auth, so it
+  cannot collide with Sana's listeners or reverse proxies.
 
 Before deploying to the VPS, run read-only checks and record results here:
 
