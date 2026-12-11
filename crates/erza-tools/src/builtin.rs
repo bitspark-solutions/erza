@@ -417,6 +417,142 @@ impl Tool for ApplyPatch {
     }
 }
 
+// ---- run_command (Phase 7, ADR-0007) ----
+
+pub struct RunCommand;
+
+const MAX_COMMAND_OUTPUT: usize = 32 * 1024;
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+#[async_trait]
+impl Tool for RunCommand {
+    fn name(&self) -> &str {
+        "run_command"
+    }
+    fn description(&self) -> &str {
+        "Run a command (argv array, no shell) inside the workspace with a timeout. Requires write permission/approval. Output is capped."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({
+                "command": { "type": "string" },
+                "args": { "type": "array", "items": { "type": "string" } },
+                "cwd": { "type": "string" },
+                "timeout_secs": { "type": "integer" },
+            }),
+            &["command"],
+        )
+    }
+    fn required_permission(&self) -> Permission {
+        Permission::Write
+    }
+    fn timeout_secs(&self) -> u64 {
+        300
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(command) = arg_str(args, "command") else {
+            return ToolOutput::error("missing required argument: command");
+        };
+        // argv[0] only: no paths, no shell metacharacters, no interpolation.
+        if command.is_empty()
+            || command.contains([
+                ' ', '&', ';', '|', '<', '>', '`', '\n', '\r', '/', '\\', '\'',
+            ])
+        {
+            return ToolOutput::error(format!("invalid command name: '{command}'"));
+        }
+        let mut argv: Vec<String> = Vec::new();
+        if let Some(arr) = args.get("args") {
+            let Some(items) = arr.as_array() else {
+                return ToolOutput::error("'args' must be an array of strings");
+            };
+            for item in items {
+                match item.as_str() {
+                    Some(s) => argv.push(s.to_string()),
+                    None => return ToolOutput::error("'args' must be an array of strings"),
+                }
+            }
+        }
+        let cwd_rel = arg_str(args, "cwd").unwrap_or(".");
+        let cwd = match resolve(ctx, cwd_rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if !cwd.is_dir() {
+            return ToolOutput::error(format!("cwd '{cwd_rel}' is not a directory"));
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(1, 300);
+
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(&argv)
+            .current_dir(&cwd)
+            .env_clear()
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for key in ENV_ALLOWLIST {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return ToolOutput::error(format!("cannot start '{command}': {e}"));
+            }
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => {
+                let code = output.status.code().unwrap_or(-1);
+                let stdout = truncate_bytes(&output.stdout, MAX_COMMAND_OUTPUT / 2);
+                let stderr = truncate_bytes(&output.stderr, MAX_COMMAND_OUTPUT / 2);
+                let body = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+                if output.status.success() {
+                    ToolOutput::ok(body)
+                } else {
+                    ToolOutput::error(body)
+                }
+            }
+            Ok(Err(e)) => ToolOutput::error(format!("command '{command}' failed to run: {e}")),
+            Err(_) => ToolOutput::error(format!(
+                "command '{command}' timed out after {timeout_secs}s and was terminated"
+            )),
+        }
+    }
+}
+
+fn truncate_bytes(bytes: &[u8], max: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= max {
+        text.into_owned()
+    } else {
+        format!("{}…[truncated]", &text[..max])
+    }
+}
+
 /// Registry with all built-in tools.
 pub fn default_registry() -> ToolRegistry {
     let mut r = ToolRegistry::new();
@@ -426,6 +562,7 @@ pub fn default_registry() -> ToolRegistry {
     r.register(Arc::new(ReadFileMetadata));
     r.register(Arc::new(WriteFile));
     r.register(Arc::new(ApplyPatch));
+    r.register(Arc::new(RunCommand));
     r
 }
 
@@ -495,6 +632,50 @@ mod tests {
             .dispatch(
                 "write_file",
                 &json!({"path":"x.txt","content":"nope"}),
+                &readonly,
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("permission denied"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_command_executes_argv_and_rejects_shell_syntax() {
+        let (ctx, dir) = test_ctx();
+        let ok = RunCommand
+            .execute(&json!({"command":"git","args":["--version"]}), &ctx)
+            .await;
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(ok.content.contains("exit_code: 0"));
+        assert!(ok.content.to_lowercase().contains("git version"));
+
+        for bad in [
+            "git; rm -rf /",
+            "git && whoami",
+            "../evil",
+            "a/b",
+            "git --help",
+        ] {
+            let out = RunCommand.execute(&json!({"command": bad}), &ctx).await;
+            assert!(
+                out.is_error,
+                "command '{bad}' should be rejected: {}",
+                out.content
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_command_requires_write_permission_at_dispatch() {
+        let (_, dir) = test_ctx();
+        let readonly = ToolContext::new(dir.clone(), false);
+        let reg = default_registry();
+        let out = reg
+            .dispatch(
+                "run_command",
+                &json!({"command":"git","args":["--version"]}),
                 &readonly,
             )
             .await;

@@ -74,6 +74,8 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Token/session/memory usage analytics (Phase 6).
+    Usage,
     /// Tool registry inspection.
     Tools {
         #[command(subcommand)]
@@ -160,6 +162,26 @@ fn open_storage(cfg: &Config) -> Result<Arc<Storage>> {
         .map_err(|e| anyhow!("opening database {}: {e}", db_path.display()))
 }
 
+/// Shared tool context: workspace jail + write policy from config (ADR-0007).
+/// With approval_mode="prompt" (and writes not pre-approved), each Write/shell
+/// call asks the operator on stderr/stdin. Best suited to `erza run`; in
+/// `chat` mode stdin is the conversation loop, so prompting is opt-in only.
+fn tool_context(cfg: &Config) -> ToolContext {
+    let base = ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools);
+    if cfg.runtime.approval_mode == "prompt" && !cfg.runtime.allow_write_tools {
+        base.with_approver(Arc::new(|tool: &str, summary: &str| {
+            eprintln!(
+                "\n[approval needed] tool '{tool}'\n  args: {summary}\nAllow this call? [y/N]"
+            );
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+        }))
+    } else {
+        base
+    }
+}
+
 fn build_agent(cfg: &Config, storage: Arc<Storage>, no_stream: bool) -> Result<AgentLoop> {
     std::fs::create_dir_all(&cfg.runtime.workspace)
         .with_context(|| format!("creating workspace {}", cfg.runtime.workspace.display()))?;
@@ -189,7 +211,7 @@ fn build_agent(cfg: &Config, storage: Arc<Storage>, no_stream: bool) -> Result<A
         .map(|s| format!("{}: {}", s.name, s.description))
         .collect();
     let ctx = ContextBuilder::new(system, skills_index, cfg.runtime.context_token_budget);
-    let tool_ctx = ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools);
+    let tool_ctx = tool_context(cfg);
     Ok(AgentLoop::new(
         provider,
         registry,
@@ -252,16 +274,36 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
         }
         Command::Session { action } => cmd_session(config_path.as_deref(), action),
         Command::Memory { action } => cmd_memory(config_path.as_deref(), action),
+        Command::Usage => {
+            let cfg = load_config(config_path.as_deref())?;
+            let storage = open_storage(&cfg)?;
+            let usage = storage.total_usage().map_err(|e| anyhow!(e))?;
+            let sessions = storage
+                .list_sessions(&cfg.agent.profile_id)
+                .map_err(|e| anyhow!(e))?;
+            let memories = storage
+                .list_memory(&cfg.agent.profile_id, 10_000)
+                .map_err(|e| anyhow!(e))?;
+            println!(
+                "provider: {} model={}",
+                cfg.provider.name, cfg.provider.model
+            );
+            println!("prompt_tokens:     {}", usage.prompt_tokens);
+            println!("completion_tokens: {}", usage.completion_tokens);
+            println!("total_tokens:      {}", usage.total_tokens);
+            println!("sessions:          {}", sessions.len());
+            println!("memory_items:      {}", memories.len());
+            Ok(())
+        }
         Command::Tools { .. } => {
             let cfg = load_config(config_path.as_deref())?;
             let reg = default_registry();
-            let ctx =
-                ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools);
+            let ctx = tool_context(&cfg);
             for def in reg.model_definitions(&ctx) {
                 println!("{} — {}", def.name, def.description);
             }
-            if !cfg.runtime.allow_write_tools {
-                println!("(write tools hidden: allow_write_tools=false)");
+            if !cfg.runtime.allow_write_tools && cfg.runtime.approval_mode != "prompt" {
+                println!("(write/shell tools hidden: allow_write_tools=false, approval_mode=deny)");
             }
             Ok(())
         }
@@ -401,19 +443,18 @@ async fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
     println!(
         "[PASS] tools: {} built-in tools registered ({} visible to model)",
         reg.len(),
-        reg.model_definitions(&ToolContext::new(
-            cfg.runtime.workspace.clone(),
-            cfg.runtime.allow_write_tools
-        ))
-        .len()
+        reg.model_definitions(&tool_context(&cfg)).len()
     );
     println!(
-        "[INFO] write tools: {}",
+        "[INFO] write/shell tools: {} (approval_mode={})",
         if cfg.runtime.allow_write_tools {
-            "enabled"
+            "enabled (pre-approved)"
+        } else if cfg.runtime.approval_mode == "prompt" {
+            "per-call operator approval"
         } else {
-            "disabled (allow_write_tools=false)"
-        }
+            "disabled (allow_write_tools=false, approval_mode=deny)"
+        },
+        cfg.runtime.approval_mode
     );
     if failures > 0 {
         return Err(anyhow!("doctor found {failures} failing check(s)"));

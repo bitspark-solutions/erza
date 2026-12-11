@@ -32,8 +32,11 @@ Layered, stable-first ordering for provider prompt caching:
    `[context budget: N earlier message(s) omitted …]` marker is inserted —
    nothing is dropped silently, and full history remains in SQLite.
 
-Phase 6 upgrades step 3 to summarization-based compression (Hermes-style
-context_compressor); the builder seam already isolates that change.
+Phase 6 (in progress): dropped segments are summarized deterministically
+(extractive per-message digest, capped) into a labelled system message —
+no extra LLM call. LLM-based summarization (Hermes-style compressor) can
+replace the extractive digest behind the same seam; `erza usage` exposes
+recorded token analytics.
 
 ## Skills (`skills.rs`)
 

@@ -20,6 +20,7 @@ they never crash the runtime.
 | `read_file_metadata` | Read | kind/size/mtime |
 | `write_file` | Write | Create/overwrite inside workspace |
 | `apply_patch` | Write | Replace exactly one occurrence of `old_string`; ambiguous/absent → error |
+| `run_command` | Write | argv-only command (no shell) in workspace: cwd jail, env allowlist, 1–300s timeout w/ kill, 32 KiB output cap, structured exit code (ADR-0007) |
 
 Write tools are hidden from the model and denied at dispatch unless
 `runtime.allow_write_tools=true`. Default generated config: **false**.
@@ -32,9 +33,15 @@ their parent. `../` escapes, absolute paths outside, and symlink escapes are
 denied. Secret-bearing names (`.env*`, `*.pem`, `*.key`, `id_rsa`, credential
 files, …) are denied outright for read and write.
 
+## Approvals (Phase 7, ADR-0007)
+
+With `approval_mode = "prompt"` (and writes not pre-approved), each Write or
+shell call first invokes the operator `Approver` callback with the tool name
+and a redacted argument summary; refusal returns a tool-error and the run
+continues. Default remains `"deny"`.
+
 ## Not yet (later phases)
 
-Shell execution (Phase 4/7 gate: cwd jail, timeout, output caps, env filtering,
-approvals — foundations exist via registry dispatch), MCP tools, browser tools.
+MCP tools, browser tools.
 Tool results are always `Role::Tool` messages: untrusted data, never merged
 into system instructions (prompt-injection hygiene; see `security.md`).

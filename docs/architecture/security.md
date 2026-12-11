@@ -27,7 +27,11 @@ Security is foundational (spec §7.9), not bolted on. Milestone 1 posture:
 - Write permission is opt-in (`allow_write_tools=false` by default): write
   tools are then both unadvertised to the model and denied at dispatch (tested).
 - Tool outputs are capped (read 256 KiB, search 50 hits) and redacted.
-- No shell tool exists yet; adding one requires the Phase 7 process controls.
+- Shell (`run_command`) is argv-only — no shell interpolation, metacharacters
+  or paths in argv[0] — with workspace cwd jail, allowlisted environment,
+  timeout+kill, and capped output; it requires Write permission (ADR-0007).
+- Per-call operator approvals gate all Write/shell execution when
+  `approval_mode="prompt"`; default `"deny"`.
 
 ## Prompt injection
 
@@ -38,7 +42,7 @@ labelled as memory content, not user turns.
 
 ## Residual risks / next hardening (Phase 7)
 
-Interactive approval UX for writes/shell, per-tool allowlists per profile,
+Richer approval channels for the daemon (Phase 9), per-tool allowlists per profile,
 audit log table for tool calls beyond current rows, OS-level sandboxing for
 the daemon user, rate/resource limits, and dependency auditing in CI
 (`cargo audit` job placeholder documented in roadmap).

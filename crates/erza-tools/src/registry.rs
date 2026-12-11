@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Operator approval callback for Write tools: receives (tool name, redacted
+/// argument summary) and returns true to allow this one call.
+pub type Approver = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// Minimum permission a tool requires. Ordered: Read < Write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Permission {
@@ -15,10 +19,32 @@ pub enum Permission {
 }
 
 /// Execution context handed to every tool: the workspace jail + write consent.
-#[derive(Debug, Clone)]
+/// Write policy (ADR-0007): pre-approved via `allow_write`, else each call may
+/// be approved by the operator through `approver`, else denied.
 pub struct ToolContext {
     pub workspace: PathBuf,
     pub allow_write: bool,
+    pub approver: Option<Approver>,
+}
+
+impl Clone for ToolContext {
+    fn clone(&self) -> Self {
+        Self {
+            workspace: self.workspace.clone(),
+            allow_write: self.allow_write,
+            approver: self.approver.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("workspace", &self.workspace)
+            .field("allow_write", &self.allow_write)
+            .field("approver_present", &self.approver.is_some())
+            .finish()
+    }
 }
 
 impl ToolContext {
@@ -26,9 +52,19 @@ impl ToolContext {
         Self {
             workspace,
             allow_write,
+            approver: None,
         }
     }
+    pub fn with_approver(mut self, approver: Approver) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+    /// Whether the tool may be *offered* to the model. Actual Write execution
+    /// still goes through per-call approval when not pre-approved.
     pub fn permits(&self, required: Permission) -> bool {
+        required == Permission::Read || self.allow_write || self.approver.is_some()
+    }
+    pub fn can_execute_without_approval(&self, required: Permission) -> bool {
         required == Permission::Read || self.allow_write
     }
 }
@@ -121,9 +157,21 @@ impl ToolRegistry {
         };
         if !ctx.permits(tool.required_permission()) {
             return ToolOutput::error(format!(
-                "permission denied: tool '{name}' requires {:?} permission, which is disabled in this profile",
+                "permission denied: tool '{name}' requires {:?} permission, which is disabled in this profile (set allow_write_tools=true or approval_mode=\"prompt\")",
                 tool.required_permission()
             ));
+        }
+        // Per-call operator approval for Write tools that are not pre-approved.
+        if !ctx.can_execute_without_approval(tool.required_permission()) {
+            if let Some(approver) = &ctx.approver {
+                let summary = redact_secrets(&args.to_string());
+                let summary: String = summary.chars().take(300).collect();
+                if !approver(name, &summary) {
+                    return ToolOutput::error(format!(
+                        "denied by operator: approval for tool '{name}' was refused"
+                    ));
+                }
+            }
         }
         let timeout = Duration::from_secs(tool.timeout_secs().max(1));
         let out = match tokio::time::timeout(timeout, tool.execute(args, ctx)).await {
@@ -137,5 +185,50 @@ impl ToolRegistry {
             content: redact_secrets(&out.content),
             is_error: out.is_error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn approver_can_allow_and_deny_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "erza-approval-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = crate::builtin::default_registry();
+
+        let allow = AtomicBool::new(false);
+        let approver: Approver = {
+            let a = Arc::new(allow);
+            Arc::new(move |_, _| a.load(Ordering::SeqCst))
+        };
+        // Approver refuses: write denied before execution.
+        let ctx = ToolContext::new(dir.clone(), false).with_approver(approver.clone());
+        let out = reg
+            .dispatch("write_file", &json!({"path":"a.txt","content":"x"}), &ctx)
+            .await;
+        assert!(out.is_error && out.content.contains("denied by operator"));
+        assert!(!dir.join("a.txt").exists());
+
+        // Operator approves via shared flag: same context (approver reads flag).
+        // (approver closure captured its own Arc copy; use a fresh context with
+        let approver2: Approver = Arc::new(|_, _| true);
+        let ctx2 = ToolContext::new(dir.clone(), false).with_approver(approver2);
+        let out = reg
+            .dispatch("write_file", &json!({"path":"a.txt","content":"x"}), &ctx2)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(dir.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

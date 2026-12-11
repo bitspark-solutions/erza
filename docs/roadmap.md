@@ -10,18 +10,27 @@ Status as of Milestone 1 (2026-12-11). Phase definitions per spec §11.
 | 3 — Agent loop | Multi-turn loop, tool cycle, caps, cancellation | ✅ Done (mock-tested incl. streaming events) |
 | 4 — Tool execution | Registry, schemas, dispatch, file tools, permissions | ✅ Done for file tools; shell tool deferred to Phase 7 gates |
 | 5 — Persistence & memory | SQLite, migrations, sessions, resume, FTS memory | ✅ Done (reopen/resume tested) |
-| 6 — Context & efficiency | Summarization compression, prompt-caching flags, usage analytics | 🔶 Partial: budget selection + marker in place; summarizer + cache flags next |
-| 7 — Security & reliability | Approvals UX, shell safety, process limits, graceful shutdown | 🔶 Partial: jail/permissions/redaction done; approval UX + shell next |
+| 6 — Context & efficiency | Summarization compression, prompt-caching flags, usage analytics | 🔶 In progress: budget selection + extractive summary of dropped history; `erza usage` analytics; provider cache flags deferred. Vector retrieval (Qdrant-class) trigger-based per ADR-0006 |
+| 7 — Security & reliability | Approvals UX, shell safety, process limits, graceful shutdown | 🔶 In progress: jail/permissions/redaction done; interactive write/shell approvals + argv-only shell tool (ADR-0007) |
 | 8 — Erza identity | SOUL.md, coordinator skills, dry-run scenarios | ✅ SOUL.md + example skill shipped; scenario tests next |
 | 9 — Daemon & service | Long-running mode, health, local API, systemd | ⬜ Script template in repo; implementation next after VPS inspection |
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | ⬜ Blocked on Phases 6–9 + Sana interface inspection |
 | 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | ⬜ As needed |
 
+## Technology evaluation
+
+Temporal, Kafka, mem0, Qdrant, and Graphify are evaluated in
+`docs/decisions/0006-external-technology-evaluation.md`: none adopted into the
+core by default; each has a named seam and adoption trigger (memory provider,
+event transport, workflow engine, project graph) revisited at Phases 6/9/10.
+
 ## Next recommended milestone
 
 1. Live-provider smoke test on the VPS (or dev machine) with a real
    `ERZA_API_KEY`: `erza doctor` → streaming `erza run` → tool demo.
+   *(Blocked only on key/VPS access; everything else is ready.)*
 2. VPS read-only inspection (commands in `docs/infrastructure.md`), then
-   deploy Milestone 1 alongside Sana with its own data dir.
-3. Phase 6: summarization-based compression behind `ContextBuilder`.
-4. Phase 7: approval flow for writes; shell tool behind approvals + jail.
+   deploy alongside Sana with its own data dir.
+3. Finish Phase 6: provider-aware prompt-caching flags; semantic retrieval
+   behind the memory seam when keyword search demonstrably misses.
+4. Finish Phase 7: graceful-shutdown hardening for the Phase 9 daemon.

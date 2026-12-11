@@ -57,41 +57,104 @@ impl ContextBuilder {
             }
             out.push(Message::system(mem.trim_end().to_string()));
         }
-        out.extend(select_history(history, self.token_budget));
+        let selection = select_history(history, self.token_budget);
+        if !selection.dropped.is_empty() {
+            out.push(Message::system(format!(
+                "# Earlier conversation (compacted summary)\n{}\n[{} earlier message(s) compacted for the context budget; full history remains stored and resumable]",
+                summarize_compacted(&selection.dropped),
+                selection.dropped.len()
+            )));
+        }
+        out.extend(selection.kept);
         out
     }
 }
 
-/// Keep the newest messages within budget; insert one explicit compaction
-/// marker when older messages were dropped. Never drops silently.
-/// Full summarization-based compression is Phase 6 (see roadmap).
-pub fn select_history(history: &[Message], token_budget: usize) -> Vec<Message> {
+/// Result of history selection: newest messages kept verbatim, older ones
+/// compacted (summarized by the caller, never dropped silently).
+pub struct HistorySelection {
+    pub kept: Vec<Message>,
+    pub dropped: Vec<Message>,
+}
+
+/// Keep the newest messages within budget; the rest are returned as
+/// `dropped` for summarization (Phase 6). Always keeps ≥1 message.
+pub fn select_history(history: &[Message], token_budget: usize) -> HistorySelection {
     if token_budget == 0 {
-        return history.to_vec();
+        return HistorySelection {
+            kept: history.to_vec(),
+            dropped: Vec::new(),
+        };
     }
-    let mut kept: Vec<Message> = Vec::new();
+    let mut kept_rev: Vec<Message> = Vec::new();
+    let mut dropped_rev: Vec<Message> = Vec::new();
     let mut used = 0usize;
-    let mut dropped = 0usize;
     for msg in history.iter().rev() {
         let cost = msg.estimate_tokens();
-        // Always keep at least the newest message.
-        if used + cost > token_budget && !kept.is_empty() {
-            dropped += 1;
+        if used + cost > token_budget && !kept_rev.is_empty() {
+            dropped_rev.push(msg.clone());
             continue;
         }
         used += cost;
-        kept.push(msg.clone());
+        kept_rev.push(msg.clone());
     }
+    let mut kept = kept_rev;
     kept.reverse();
-    if dropped > 0 {
-        let mut with_marker = vec![Message::system(format!(
-            "[context budget: {dropped} earlier message(s) omitted from this request; full history remains stored and resumable]"
-        ))];
-        with_marker.extend(kept);
-        with_marker
-    } else {
-        kept
+    let mut dropped = dropped_rev;
+    dropped.reverse();
+    HistorySelection { kept, dropped }
+}
+
+/// Deterministic extractive summary of compacted messages (no extra LLM
+/// call, no cost): one truncated line per message, capped overall.
+/// LLM-based summarization can replace this behind the same seam later.
+pub fn summarize_compacted(dropped: &[Message]) -> String {
+    const MAX_CHARS: usize = 1600;
+    const MAX_PER_MSG: usize = 160;
+    let mut out = String::new();
+    for msg in dropped {
+        if out.len() >= MAX_CHARS {
+            out.push_str("- …(summary truncated)\n");
+            break;
+        }
+        let mut line = String::new();
+        if let Some(c) = &msg.content {
+            let first: String = c
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(MAX_PER_MSG)
+                .collect();
+            line.push_str(&first);
+        }
+        if !msg.tool_calls.is_empty() {
+            let calls: Vec<String> = msg
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    format!(
+                        "{}({})",
+                        tc.name,
+                        tc.arguments
+                            .to_string()
+                            .chars()
+                            .take(80)
+                            .collect::<String>()
+                    )
+                })
+                .collect();
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&format!("[tool calls: {}]", calls.join(", ")));
+        }
+        if line.is_empty() {
+            line.push_str("(empty)");
+        }
+        out.push_str(&format!("- {}: {}\n", msg.role.as_str(), line.trim()));
     }
+    out.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -122,16 +185,55 @@ mod tests {
     }
 
     #[test]
-    fn history_selection_inserts_marker_when_dropping() {
+    fn history_selection_summarizes_dropped_when_compacting() {
         let history: Vec<Message> = (0..10)
             .map(|i| Message::user(format!("message number {i} with some padding text")))
             .collect();
         let selected = select_history(&history, 30);
-        assert!(selected.len() < history.len());
-        assert!(selected[0].content.as_ref().unwrap().contains("omitted"));
+        assert!(selected.kept.len() < history.len());
+        assert!(!selected.dropped.is_empty());
         assert_eq!(
-            selected.last().unwrap().content,
+            selected.kept.last().unwrap().content,
             history.last().unwrap().content
         );
+        // End-to-end through the builder: compacted summary is present and
+        // names the earliest dropped content; nothing vanishes silently.
+        let b = ContextBuilder::new("BASE".into(), vec![], 30);
+        let msgs = b.build(&history, &[]);
+        let summary = msgs
+            .iter()
+            .find(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("compacted summary"))
+            })
+            .expect("summary message");
+        let text = summary.content.as_ref().unwrap();
+        assert!(text.contains("message number 0"), "summary: {text}");
+        assert!(text.contains("resumable"));
+    }
+
+    #[test]
+    fn summary_is_capped_and_includes_tool_calls() {
+        let big = HistorySelection {
+            kept: vec![],
+            dropped: vec![
+                Message::user("x".repeat(5000)),
+                Message {
+                    role: erza_core::Role::Assistant,
+                    content: None,
+                    tool_calls: vec![erza_core::ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    }],
+                    tool_call_id: None,
+                    name: None,
+                },
+            ],
+        };
+        let s = summarize_compacted(&big.dropped);
+        assert!(s.len() <= 1600 + 64, "len={}", s.len());
+        assert!(s.contains("read_file"));
     }
 }

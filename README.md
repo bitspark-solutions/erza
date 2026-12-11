@@ -37,6 +37,7 @@ ERZA_API_KEY=sk-... ./target/release/erza run --prompt "Summarise the workspace"
 ./target/release/erza memory search "staging VPS"
 ./target/release/erza tools list
 ./target/release/erza skills list
+./target/release/erza usage            # recorded token/session/memory analytics
 ./target/release/erza config show
 ```
 
@@ -81,7 +82,9 @@ secrets never live in config files. Overrides: `ERZA_PROVIDER_NAME`,
 
 Tools are jailed to the workspace (traversal/symlink escapes denied),
 secret-bearing files (`.env`, keys…) are never accessible to tools, tool
-output is secret-redacted, and there is no shell tool or network listener yet.
+output is secret-redacted, and there is no network listener yet. Writes and
+the argv-only shell tool run only when pre-approved (`allow_write_tools`) or
+approved per call (`approval_mode = "prompt"`; see ADR-0007).
 
 License: MIT (see `LICENSE`). Reference architecture study:
 <https://github.com/NousResearch/hermes-agent> (MIT, Nous Research); Erza is

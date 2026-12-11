@@ -58,9 +58,13 @@ pub struct RuntimeConfig {
     pub max_turns: usize,
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls_per_turn: usize,
-    /// When false, write/patch tools are denied (read-only agent).
+    /// When false, write/patch tools are denied (read-only agent) unless
+    /// `approval_mode = "prompt"` asks the operator per call (ADR-0007).
     #[serde(default)]
     pub allow_write_tools: bool,
+    /// Write/shell approval policy: "deny" (default) or "prompt" (ask operator).
+    #[serde(default = "default_approval_mode")]
+    pub approval_mode: String,
     /// Approximate token budget for history sent to the model each turn.
     #[serde(default = "default_context_budget")]
     pub context_token_budget: usize,
@@ -74,6 +78,9 @@ fn default_max_tool_calls() -> usize {
 }
 fn default_context_budget() -> usize {
     24_000
+}
+fn default_approval_mode() -> String {
+    "deny".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +162,7 @@ impl Config {
                 max_turns: default_max_turns(),
                 max_tool_calls_per_turn: default_max_tool_calls(),
                 allow_write_tools: false,
+                approval_mode: default_approval_mode(),
                 context_token_budget: default_context_budget(),
             },
             logging: LoggingConfig::default(),
@@ -207,6 +215,11 @@ impl Config {
         if let Ok(v) = std::env::var("ERZA_ALLOW_WRITE_TOOLS") {
             self.runtime.allow_write_tools = v == "1" || v.eq_ignore_ascii_case("true");
         }
+        if let Ok(v) = std::env::var("ERZA_APPROVAL_MODE") {
+            if !v.is_empty() {
+                self.runtime.approval_mode = v;
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -225,6 +238,12 @@ impl Config {
         }
         if self.runtime.max_turns == 0 {
             return Err(CoreError::Config("runtime.max_turns must be >= 1".into()));
+        }
+        if !matches!(self.runtime.approval_mode.as_str(), "deny" | "prompt") {
+            return Err(CoreError::Config(format!(
+                "runtime.approval_mode must be 'deny' or 'prompt', got '{}'",
+                self.runtime.approval_mode
+            )));
         }
         Ok(())
     }
@@ -257,7 +276,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {}\nmax_turns: {} streaming: {}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={}\nmax_turns: {} streaming: {}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -268,6 +287,7 @@ impl Config {
             self.runtime.workspace.display(),
             self.runtime.data_dir.display(),
             self.runtime.allow_write_tools,
+            self.runtime.approval_mode,
             self.runtime.max_turns,
             self.provider.streaming,
         )

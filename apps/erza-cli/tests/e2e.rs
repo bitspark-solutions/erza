@@ -56,7 +56,7 @@ fn full_cli_vertical_slice() {
     // tools list shows read tools, hides writes by default
     let out = run_ok(&["tools", "list"], &config, &mock);
     assert!(out.contains("list_directory"));
-    assert!(out.contains("write tools hidden"));
+    assert!(out.contains("tools hidden"));
 
     // Run 1: TOOL_DEMO triggers a real list_directory call through the agent loop.
     // (stdout contains streamed text "tool result: ..." plus stderr stats)
@@ -123,6 +123,11 @@ fn full_cli_vertical_slice() {
     // Config show never prints a secret value.
     let out = run_ok(&["config", "show"], &config, &mock);
     assert!(out.contains("api_key_present="));
+
+    // Usage analytics command (Phase 6).
+    let out = run_ok(&["usage"], &config, &mock);
+    assert!(out.contains("total_tokens:"), "usage output:\n{out}");
+    assert!(out.contains("sessions:"), "usage output:\n{out}");
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
