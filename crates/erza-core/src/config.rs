@@ -257,9 +257,11 @@ impl Config {
         // Daemon must stay on loopback (no unauthenticated network API, spec §7.9).
         match self.runtime.daemon_addr.parse::<std::net::SocketAddr>() {
             Ok(addr) if addr.ip().is_loopback() => {}
-            Ok(addr) => return Err(CoreError::Config(format!(
+            Ok(addr) => {
+                return Err(CoreError::Config(format!(
                 "runtime.daemon_addr {addr} is not loopback; Erza daemon must bind loopback only"
-            ))),
+            )))
+            }
             Err(e) => {
                 return Err(CoreError::Config(format!(
                     "runtime.daemon_addr '{}' is invalid: {e}",
