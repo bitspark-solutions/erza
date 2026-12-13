@@ -74,6 +74,19 @@ CREATE TABLE IF NOT EXISTS memory_items (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_profile ON memory_items(profile_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    session_id TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    sent_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_events(status, created_at);
 "#;
 
 pub struct Storage {

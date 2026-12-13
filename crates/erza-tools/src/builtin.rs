@@ -572,12 +572,18 @@ mod tests {
     use serde_json::json;
 
     fn test_ctx() -> (ToolContext, PathBuf) {
+        // Counter suffix: pid+nanos alone collide when parallel tests start
+        // within the same clock tick (observed flake on Windows).
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("erza-tools-test-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "erza-tools-test-{}-{nanos}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         (ToolContext::new(dir.clone(), true), dir)
     }

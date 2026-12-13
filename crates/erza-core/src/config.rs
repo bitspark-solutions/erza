@@ -437,7 +437,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} daemon_addr={} daemon_auth={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -451,6 +451,9 @@ impl Config {
             self.runtime.approval_mode,
             self.runtime.daemon_addr,
             self.daemon_token().is_some(),
+            self.runtime.daemon_max_body_bytes,
+            self.runtime.daemon_max_prompt_chars,
+            self.runtime.daemon_max_concurrent_runs,
             self.runtime.max_turns,
             self.provider.streaming,
             self.provider.prompt_caching,

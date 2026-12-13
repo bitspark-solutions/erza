@@ -95,6 +95,50 @@ enum Command {
         #[command(subcommand)]
         action: Option<SkillsAction>,
     },
+    /// Phase 10 outbox events: list + dispatch to a JSONL file or HTTPS URL.
+    Events {
+        #[command(subcommand)]
+        action: EventsAction,
+    },
+    /// Phase 10 collaboration planners (dry-run payloads; nothing sent).
+    Collab {
+        #[command(subcommand)]
+        action: CollabAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum EventsAction {
+    List {
+        /// Only pending (undispatched) events.
+        #[arg(long)]
+        pending: bool,
+    },
+    Dispatch {
+        /// Append events as JSON lines to this file, then mark them sent.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// POST each event as JSON to this HTTPS (or loopback HTTP) URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// Env var holding the bearer token for --url (name only, never a value).
+        #[arg(long, default_value = "ERZA_SANA_TOKEN")]
+        token_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CollabAction {
+    Plan {
+        /// sana | clickup | github
+        kind: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Acceptance criterion (sana only; repeatable).
+        #[arg(long)]
+        criterion: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -333,6 +377,8 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
             }
             Ok(())
         }
+        Command::Events { action } => cmd_events(config_path.as_deref(), action).await,
+        Command::Collab { action } => cmd_collab(config_path.as_deref(), action),
     }
 }
 
@@ -642,6 +688,8 @@ struct DaemonState {
     storage: Arc<Storage>,
     agent: Arc<AgentLoop>,
     token: Option<String>,
+    /// Phase 9 hardening: bounds concurrent /run executions (429 beyond).
+    run_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(serde::Deserialize)]
@@ -688,6 +736,11 @@ async fn health(axum::extract::State(s): axum::extract::State<Arc<DaemonState>>)
             "auth": s.token.is_some(),
             "sessions": sessions,
             "total_tokens": usage.total_tokens,
+            "limits": {
+                "max_body_bytes": s.cfg.runtime.daemon_max_body_bytes,
+                "max_prompt_chars": s.cfg.runtime.daemon_max_prompt_chars,
+                "max_concurrent_runs": s.cfg.runtime.daemon_max_concurrent_runs,
+            },
         })),
     )
 }
@@ -732,6 +785,22 @@ async fn run_prompt_handler(
     if req.prompt.trim().is_empty() {
         return json_err(axum::http::StatusCode::BAD_REQUEST, "prompt is empty");
     }
+    if req.prompt.chars().count() > s.cfg.runtime.daemon_max_prompt_chars {
+        return json_err(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "prompt exceeds daemon_max_prompt_chars",
+        );
+    }
+    // Phase 9 hardening: reject (429) rather than queue unbounded runs.
+    let _run_permit = match s.run_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return json_err(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent runs",
+            )
+        }
+    };
     let session_id = match req.session_id {
         Some(id) => match s.storage.session_exists(&id) {
             Ok(true) => id,
@@ -776,6 +845,26 @@ async fn run_prompt_handler(
             &e.to_string(),
         ),
     }
+}
+
+/// Phase 9 hardening: structured access log (method/path/status/latency
+/// only — never headers, bodies, prompts, or tokens).
+async fn access_log(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = resp.status().as_u16(),
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        "daemon request"
+    );
+    resp
 }
 
 async fn shutdown_signal() {
@@ -827,6 +916,9 @@ async fn cmd_daemon(
         );
     }
     let state = Arc::new(DaemonState {
+        run_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            cfg.runtime.daemon_max_concurrent_runs.max(1),
+        )),
         cfg: cfg.clone(),
         storage,
         agent,
@@ -836,6 +928,11 @@ async fn cmd_daemon(
         .route("/health", axum::routing::get(health))
         .route("/sessions", axum::routing::get(list_sessions_handler))
         .route("/run", axum::routing::post(run_prompt_handler))
+        // Phase 9 hardening: body-size ceiling + access logging.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            cfg.runtime.daemon_max_body_bytes,
+        ))
+        .layer(axum::middleware::from_fn(access_log))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(&cfg.runtime.daemon_addr)
         .await
@@ -953,5 +1050,152 @@ fn cmd_memory(config_path: Option<&Path>, action: MemoryAction) -> Result<()> {
             println!("deleted memory {id}");
         }
     }
+    Ok(())
+}
+
+async fn cmd_events(config_path: Option<&Path>, action: EventsAction) -> Result<()> {
+    use std::io::Write as _;
+    let cfg = load_config(config_path)?;
+    let storage = open_storage(&cfg)?;
+    match action {
+        EventsAction::List { pending } => {
+            let events = if pending {
+                storage.list_pending_events(&cfg.agent.profile_id, 100)
+            } else {
+                storage.list_events(&cfg.agent.profile_id, None, 100)
+            }
+            .map_err(|e| anyhow!(e))?;
+            if events.is_empty() {
+                println!("no events");
+            }
+            for ev in &events {
+                let err = ev
+                    .last_error
+                    .as_deref()
+                    .map(|e| format!(" error={e}"))
+                    .unwrap_or_default();
+                println!(
+                    "{} {} status={} attempts={} session={} created={}{}",
+                    ev.id,
+                    ev.event_type,
+                    ev.status,
+                    ev.attempts,
+                    ev.session_id.as_deref().unwrap_or("-"),
+                    ev.created_at,
+                    err
+                );
+            }
+            Ok(())
+        }
+        EventsAction::Dispatch {
+            file,
+            url,
+            token_env,
+        } => {
+            if file.is_some() == url.is_some() {
+                return Err(anyhow!(
+                    "exactly one of --file <path> or --url <https-url> is required"
+                ));
+            }
+            let pending = storage
+                .list_pending_events(&cfg.agent.profile_id, 100)
+                .map_err(|e| anyhow!(e))?;
+            let total = pending.len();
+            let mut sent = 0usize;
+            let mut failed = 0usize;
+            if let Some(path) = &file {
+                let mut out = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("opening events file {}", path.display()))?;
+                for ev in &pending {
+                    let line = serde_json::to_string(ev).map_err(|e| anyhow!(e))?;
+                    match writeln!(out, "{line}").and_then(|_| out.flush()) {
+                        Ok(()) => {
+                            storage.mark_event_sent(&ev.id).map_err(|e| anyhow!(e))?;
+                            sent += 1;
+                        }
+                        Err(e) => {
+                            storage
+                                .mark_event_failed(&ev.id, &e.to_string())
+                                .map_err(|e| anyhow!(e))?;
+                            failed += 1;
+                        }
+                    }
+                }
+            } else if let Some(url) = &url {
+                erza_core::collab::validate_http_endpoint(url).map_err(|e| anyhow!(e))?;
+                let token = cfg.secret_from_env(&token_env);
+                let client = reqwest::Client::new();
+                for ev in &pending {
+                    let mut req = client.post(url).json(ev);
+                    if let Some(t) = &token {
+                        req = req.bearer_auth(t);
+                    }
+                    let outcome = match req.send().await {
+                        Ok(resp) if resp.status().is_success() => Ok(()),
+                        Ok(resp) => Err(format!("http {}", resp.status())),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            storage.mark_event_sent(&ev.id).map_err(|e| anyhow!(e))?;
+                            sent += 1;
+                        }
+                        Err(e) => {
+                            storage
+                                .mark_event_failed(&ev.id, &e)
+                                .map_err(|e| anyhow!(e))?;
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+            println!("dispatched: sent={sent} failed={failed} total={total}");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_collab(config_path: Option<&Path>, action: CollabAction) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let CollabAction::Plan {
+        kind,
+        title,
+        description,
+        criterion,
+    } = action;
+    let planned = match kind.as_str() {
+        "sana" => erza_core::collab::sana_handoff(
+            &cfg.collab.sana_endpoint,
+            &title,
+            &description,
+            &criterion.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        ),
+        "clickup" => {
+            erza_core::collab::clickup_task(&cfg.collab.clickup_endpoint, &title, &description)
+        }
+        "github" => {
+            erza_core::collab::github_issue(&cfg.collab.github_endpoint, &title, &description)
+        }
+        other => {
+            return Err(anyhow!(
+                "unknown collab kind '{other}' (expected sana|clickup|github)"
+            ))
+        }
+    }
+    .map_err(|e| anyhow!(e))?;
+    // Dry-run by default: print the exact planned request, send nothing.
+    // Operators dispatch live payloads via `erza events dispatch --url ...`
+    // once endpoints/tokens are configured (parked resources, ADR-0008/0010).
+    let payload = serde_json::json!({
+        "dry_run": cfg.collab.dry_run,
+        "planned_not_sent": true,
+        "method": planned.method,
+        "url": planned.url,
+        "body": planned.body,
+    });
+    println!("{payload}");
     Ok(())
 }

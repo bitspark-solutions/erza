@@ -193,6 +193,21 @@ impl AgentLoop {
 
             if assistant_msg.tool_calls.is_empty() {
                 let text = assistant_msg.content.clone().unwrap_or_default();
+                // Outbox (Phase 10): run.completed with metadata only
+                // (no prompt/response content leaves via events).
+                let _ = self.storage.enqueue_event(
+                    &self.profile_id,
+                    "run.completed",
+                    Some(session_id),
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "turns_used": turn,
+                        "tool_calls_made": tool_calls_made,
+                        "prompt_tokens": total_usage.prompt_tokens,
+                        "completion_tokens": total_usage.completion_tokens,
+                        "total_tokens": total_usage.total_tokens,
+                    }),
+                );
                 return Ok(TurnOutcome {
                     final_text: text,
                     usage: total_usage,

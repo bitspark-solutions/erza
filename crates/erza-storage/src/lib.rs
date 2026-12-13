@@ -3,8 +3,10 @@
 
 pub mod db;
 pub mod memory;
+pub mod outbox;
 pub mod sessions;
 
 pub use db::{Storage, StorageError};
 pub use memory::MemoryItem;
+pub use outbox::OutboxEvent;
 pub use sessions::SessionMeta;

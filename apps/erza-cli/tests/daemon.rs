@@ -112,5 +112,35 @@ fn daemon_health_auth_and_run() {
     );
     assert!(resp.contains("hello daemon"), "sessions resp:\n{resp}");
 
+    // Phase 9 hardening: prompt over daemon_max_prompt_chars (20_000) -> 413.
+    let big_prompt = "a".repeat(20_001);
+    let body = format!(r#"{{"prompt":"{big_prompt}"}}"#);
+    let req = format!(
+        "POST /run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nx-erza-token: test-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let resp = http(port, &req);
+    assert!(
+        resp.contains("413"),
+        "oversized prompt resp:\n{}",
+        &resp[..resp.len().min(200)]
+    );
+
+    // Phase 9 hardening: body over daemon_max_body_bytes (1 MiB) -> 413.
+    let huge_prompt = "b".repeat(1_100_000);
+    let body = format!(r#"{{"prompt":"{huge_prompt}"}}"#);
+    let req = format!(
+        "POST /run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nx-erza-token: test-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let resp = http(port, &req);
+    assert!(
+        resp.contains("413"),
+        "oversized body resp:\n{}",
+        &resp[..resp.len().min(200)]
+    );
+
     let _ = std::fs::remove_dir_all(&data_dir);
 }

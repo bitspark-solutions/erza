@@ -21,6 +21,14 @@ impl Storage {
             "INSERT INTO sessions (id, profile_id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
             rusqlite::params![id, profile_id, title, t],
         )?;
+        // Outbox (Phase 10): same lock/transaction as the session insert.
+        crate::outbox::enqueue_conn(
+            &conn,
+            profile_id,
+            "session.created",
+            Some(&id),
+            serde_json::json!({ "title": title }),
+        )?;
         Ok(id)
     }
 

@@ -51,6 +51,15 @@ impl Storage {
                 rusqlite::params![content],
             );
         }
+        // Outbox (Phase 10): after the FTS insert (last_insert_rowid above
+        // must still refer to the memory row). Metadata only, no content.
+        crate::outbox::enqueue_conn(
+            &conn,
+            profile_id,
+            "memory.added",
+            source_session_id,
+            serde_json::json!({ "memory_id": id, "category": category }),
+        )?;
         Ok(id)
     }
 
