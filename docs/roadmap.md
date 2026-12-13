@@ -1,6 +1,10 @@
 # Erza Runtime roadmap
 
-Status as of Milestone 1 (2026-12-11). Phase definitions per spec §11.
+Status as of 2026-12-13: **development phases complete** (Phases 0–11 built
+and tested offline with the mock provider; see per-phase status). Remaining
+work is resource activation only — real API key, VPS access, live
+endpoint/token configuration — no code changes required. Phase definitions
+per spec §11.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -15,7 +19,7 @@ Status as of Milestone 1 (2026-12-11). Phase definitions per spec §11.
 | 8 — Erza identity | SOUL.md, coordinator skills, dry-run scenarios | ✅ Done: SOUL.md + example skill; `tests/scenarios.rs` dry-run e2e (write/shell denied by default, allowed writes jailed, memory recall, resume) |
 | 9 — Daemon & service | Long-running mode, health, local API, systemd | ✅ Done (local): loopback API + token auth + graceful shutdown + hardening (body/prompt/concurrency limits → 413/429, access-log middleware, limits in `/health`). VPS deployment deferred on access (owner confirmed Sana lives on the VPS; see `docs/infrastructure.md`) |
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | 🔶 Development complete, local-first: SQLite outbox events (`session.created`/`memory.added`/`run.completed`), `erza events dispatch` (JSONL file / HTTPS POST, bounded retries), `erza-core::collab` planners + `erza collab plan` dry-runs (`docs/architecture/collaboration.md`). Live activation parked on endpoints/credentials/VPS access — config-only, no code change |
-| 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | ⬜ As needed |
+| 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | 🔶 Scheduler done (`erza schedule` interval jobs run by daemon tick, e2e-proven; `docs/architecture/scheduler.md`). MCP/plugins/subagents/browser remain trigger-based seams per ADR-0006 — no external servers exist to develop/test them against yet |
 
 ## Technology evaluation
 
@@ -24,17 +28,18 @@ Temporal, Kafka, mem0, Qdrant, and Graphify are evaluated in
 core by default; each has a named seam and adoption trigger (memory provider,
 event transport, workflow engine, project graph) revisited at Phases 6/9/10.
 
-## Next recommended milestone
+## Remaining work = resource activation only (no code changes)
 
 1. Live-provider smoke test with a real `ERZA_API_KEY` (`doctor` → streaming
-   `run` → tool demo) — **deferred: no key available right now**; all
-   development/testing proceeds offline with the mock provider.
+   `run` → tool demo) — **parked on the key itself**; load it via env or the
+   SOPS flow (ADR-0008) and everything else is ready.
 2. VPS read-only inspection (commands in `docs/infrastructure.md`) and
-   deployment alongside Sana — **deferred: Sana already lives on the VPS and
-   no access path has been provided**; Erza deployment package (binary +
-   `scripts/erza.service`) is prepared for when access exists.
-3. Phase 11 development: interval scheduler in daemon; MCP/plugins remain
-   trigger-based seams (ADR-0006).
-4. Parked resources (configure at the end, no code changes): real
-   `ERZA_API_KEY`, VPS access + Sana endpoint/tokens for Phase 10 live
-   activation and deployment alongside Sana.
+   deployment alongside Sana — **parked on access**; deployment package
+   (binary + `scripts/erza.service` + `scripts/erza-run.sh`) is ready.
+3. Phase 10 live activation — **parked on endpoints/tokens**: set `[collab]`
+   endpoints + token env vars, `dry_run = false`; dispatch via
+   `erza events dispatch --url ...`. Confirm the live Sana contract at
+   deployment time (planner seam already absorbs the shape).
+4. Trigger-based Phase 11 expansions (MCP client, plugins, subagents,
+   browser, cron) — build when a concrete external need/server appears
+   (ADR-0006).

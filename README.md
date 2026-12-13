@@ -38,6 +38,8 @@ ERZA_API_KEY=sk-... ./target/release/erza run --prompt "Summarise the workspace"
 ./target/release/erza tools list
 ./target/release/erza skills list
 ./target/release/erza usage            # recorded token/session/memory analytics
+./target/release/erza schedule add daily-heartbeat "Summarise open work" --every-secs 86400
+./target/release/erza events list --pending   # Phase 10 outbox (session/memory/run events)
 ./target/release/erza config show
 ```
 

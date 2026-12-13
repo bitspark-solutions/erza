@@ -284,3 +284,75 @@ fn coordinator_memory_and_semantic_search_modes() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn daemon_runs_due_schedule() {
+    use std::io::Write as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+
+    let (data_dir, config) = init_scenario("scheduler");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let mut child = erza()
+        .arg("--config")
+        .arg(&config)
+        .args(["daemon", "--port", &port.to_string()])
+        .env("ERZA_PROVIDER_NAME", "mock")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // Wait until the daemon accepts connections.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut s) => {
+                let _ = s.write_all(
+                    b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => panic!("daemon never listened: {e}"),
+        }
+    }
+
+    // Schedule a job due in 1s; the daemon tick (5s) must run it.
+    let out = run_ok(
+        &[
+            "schedule",
+            "add",
+            "e2e-tick",
+            "scheduled hello",
+            "--every-secs",
+            "1",
+        ],
+        &config,
+        &MOCK,
+    );
+    assert!(!out.trim().is_empty(), "schedule add should print an id");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut ran = false;
+    while std::time::Instant::now() < deadline {
+        let sessions = run_ok(&["session", "list"], &config, &MOCK);
+        if sessions.contains("scheduled:e2e-tick") {
+            ran = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ran, "daemon scheduler never ran the due job within 25s");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

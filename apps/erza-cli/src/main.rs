@@ -105,6 +105,26 @@ enum Command {
         #[command(subcommand)]
         action: CollabAction,
     },
+    /// Interval schedules executed by the daemon (Phase 11).
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScheduleAction {
+    Add {
+        name: String,
+        prompt: String,
+        /// Seconds between runs.
+        #[arg(long)]
+        every_secs: u64,
+    },
+    List,
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -379,6 +399,7 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
         }
         Command::Events { action } => cmd_events(config_path.as_deref(), action).await,
         Command::Collab { action } => cmd_collab(config_path.as_deref(), action),
+        Command::Schedule { action } => cmd_schedule(config_path.as_deref(), action),
     }
 }
 
@@ -908,6 +929,7 @@ async fn cmd_daemon(
     init_tracing(&cfg);
     let storage = open_storage(&cfg)?;
     let agent = Arc::new(build_agent(&cfg, storage.clone(), true)?);
+    spawn_scheduler(storage.clone(), agent.clone(), cfg.agent.profile_id.clone());
     let token = cfg.daemon_token();
     if token.is_none() {
         eprintln!(
@@ -1198,4 +1220,95 @@ fn cmd_collab(config_path: Option<&Path>, action: CollabAction) -> Result<()> {
     });
     println!("{payload}");
     Ok(())
+}
+
+fn cmd_schedule(config_path: Option<&Path>, action: ScheduleAction) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let storage = open_storage(&cfg)?;
+    match action {
+        ScheduleAction::Add {
+            name,
+            prompt,
+            every_secs,
+        } => {
+            let id = storage
+                .add_schedule(
+                    &cfg.agent.profile_id,
+                    &name,
+                    &prompt,
+                    every_secs.min(i64::MAX as u64) as i64,
+                )
+                .map_err(|e| anyhow!(e))?;
+            println!("{id}");
+        }
+        ScheduleAction::List => {
+            let jobs = storage
+                .list_schedules(&cfg.agent.profile_id)
+                .map_err(|e| anyhow!(e))?;
+            if jobs.is_empty() {
+                println!("no schedules");
+            }
+            for j in &jobs {
+                println!(
+                    "{} {} every={}s enabled={} next={} last={}",
+                    j.id,
+                    j.name,
+                    j.every_secs,
+                    j.enabled,
+                    j.next_run_at,
+                    j.last_run_at
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".into())
+                );
+            }
+        }
+        ScheduleAction::Delete { id } => {
+            storage.delete_schedule(&id).map_err(|e| anyhow!(e))?;
+            println!("deleted schedule {id}");
+        }
+    }
+    Ok(())
+}
+
+/// Phase 11 scheduler: daemon-side tick that runs due interval jobs through
+/// the agent loop, each in its own `scheduled:<name>` session. The task is
+/// detached (process exit ends it); a job interrupted by shutdown simply
+/// remains due and runs after the next daemon start.
+fn spawn_scheduler(storage: Arc<Storage>, agent: Arc<AgentLoop>, profile_id: String) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            ticker.tick().await;
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let due = storage
+                .due_schedules(&profile_id, now_ts)
+                .unwrap_or_default();
+            for job in due {
+                let title = format!("scheduled:{}", job.name);
+                match storage.create_session(&profile_id, &title) {
+                    Ok(sid) => match agent.run_turn(&sid, &job.prompt, None, None).await {
+                        Ok(out) => tracing::info!(
+                            job = %job.name,
+                            session = %sid,
+                            tool_calls = out.tool_calls_made,
+                            "scheduled run completed"
+                        ),
+                        Err(e) => tracing::warn!(
+                            job = %job.name,
+                            session = %sid,
+                            error = %e,
+                            "scheduled run failed"
+                        ),
+                    },
+                    Err(e) => {
+                        tracing::warn!(job = %job.name, error = %e, "scheduled run: session create failed")
+                    }
+                }
+                let _ = storage.mark_schedule_ran(&job.id, now_ts);
+            }
+        }
+    });
 }
