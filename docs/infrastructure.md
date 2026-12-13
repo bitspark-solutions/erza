@@ -49,3 +49,16 @@ ls -la ~/.local/share/erza 2>/dev/null || echo "no existing Erza data dir"
   usage is recorded per completion (`usage_records`) for cost visibility.
 - Deployment: copy release binary + `erza init` a dedicated data dir per
   profile; Phase 9 adds `scripts/erza.service` (systemd template already in repo).
+
+## Secrets: SOPS simple secret (ADR-0008)
+
+Owner decision (2026-12-13): SOPS + age protected by one simple passphrase
+locally; on the VPS the 0600 age key file under `/var/lib/erza` is the secret
+(systems can't prompt) and the `scripts/erza-run.sh` launcher decrypts values
+into the daemon's environment (plain `sops -d`; `sops exec-env` fails with
+trailing args in sops 3.13.3 — verified, see ADR-0008).
+Templates/helpers in repo (`.sops.yaml` placeholder public key,
+`secrets.env.example`, `scripts/{encrypt,load}-secrets.{ps1,sh}`); plaintext
+`secrets.env` and private keys are gitignored. Erza code unchanged — it still
+only sees `ERZA_API_KEY` / `ERZA_DAEMON_TOKEN` env vars (ADR-0004). This is
+Erza-only: Sana's secrets, keys, and service are untouched.

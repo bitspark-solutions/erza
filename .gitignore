@@ -4,6 +4,15 @@
 **/*.db-shm
 .env
 config.toml
+# SOPS: plaintext secrets + age private keys are never committed.
+# (secrets.enc.env is encrypted and safe to commit; secrets.env.example is a template.)
+secrets.env
+**/secrets.env
+erza-age-key.txt
+*age-key*.txt
+age-key.txt
+*.agekey
+keys.txt
 *.log
 data/
 workspace/data/

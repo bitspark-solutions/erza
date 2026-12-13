@@ -89,6 +89,39 @@ secrets never live in config files. Overrides: `ERZA_PROVIDER_NAME`,
 `ERZA_BASE_URL`, `ERZA_MODEL`, `ERZA_WORKSPACE`, `ERZA_ALLOW_WRITE_TOOLS`,
 `ERZA_DATA_DIR`. Write tools stay disabled until `allow_write_tools = true`.
 
+### Secrets (SOPS simple secret, optional)
+
+Erza only reads env vars, so SOPS+age is just how they get populated at rest
+(ADR-0008): one passphrase protects your age key locally; the encrypted
+`secrets.enc.env` is safe to keep/commit, while plaintext `secrets.env` and
+`erza-age-key.txt` are gitignored and never committed.
+
+```powershell
+# Windows (once): winget install SecretsOPerationS.SOPS FiloSottile.age
+age-keygen -p -o erza-age-key.txt      # set your simple passphrase when prompted
+#   copy the printed age1q... public key into .sops.yaml (replacing the placeholder)
+copy secrets.env.example secrets.env   # fill in real values locally
+.\scripts\encrypt-secrets.ps1
+. .\scripts\load-secrets.ps1           # dot-source: decrypts into THIS terminal only
+.\target\release\erza.exe doctor       # api_key_present=true (value never shown)
+```
+
+```bash
+# Linux/macOS (once): apt install sops age
+age-keygen -p -o erza-age-key.txt      # then put the age1q... public key in .sops.yaml
+cp secrets.env.example secrets.env     # fill in real values locally
+./scripts/encrypt-secrets.sh
+source scripts/load-secrets.sh         # decrypts into THIS shell only
+./target/release/erza doctor
+```
+
+On the VPS, the launcher `scripts/erza-run.sh` (installed to
+`/usr/local/bin/erza-run.sh`, see `scripts/erza.service`) decrypts
+`/var/lib/erza/secrets.enc.env` into the environment and execs `erza daemon` —
+plain `sops -d`, because sops 3.13.3's `exec-env` fails with trailing command
+args (verified; ADR-0008). There the age key file (0600, user `erza`) is the
+secret, since a service cannot prompt for a passphrase.
+
 ## Safety defaults
 
 Tools are jailed to the workspace (traversal/symlink escapes denied),

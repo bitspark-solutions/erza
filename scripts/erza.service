@@ -5,8 +5,18 @@
 #
 # Install (on the VPS, after Phase 0 inspection):
 #   sudo useradd --system --home /var/lib/erza erza 2>/dev/null || true
+#   sudo install -m 0755 scripts/erza-run.sh /usr/local/bin/erza-run.sh
 #   sudo cp scripts/erza.service /etc/systemd/system/erza.service
 #   sudo systemctl daemon-reload && sudo systemctl enable --now erza
+#
+# Secrets (SOPS simple secret, ADR-0008): the encrypted file and the age key live
+# only on the VPS under /var/lib/erza (key: 0600, owned by user `erza`):
+#   sops --encrypt --output /var/lib/erza/secrets.enc.env secrets.env
+#   sudo install -o erza -g erza -m 0600 erza-age-key.txt /var/lib/erza/erza-age-key.txt
+# Requires `sops` on the VPS (apt install sops age). The launcher script
+# (erza-run.sh) decrypts into the environment and execs `erza daemon`; it is
+# used instead of `sops exec-env`, which fails with trailing args in sops
+# 3.13.3 (verified; see ADR-0008).
 
 [Unit]
 Description=Erza Runtime (autonomous AI agent)
@@ -17,10 +27,12 @@ Wants=network-online.target
 Type=simple
 User=erza
 Environment=ERZA_DATA_DIR=/var/lib/erza
-# API key is injected by the environment (e.g. EnvironmentFile with 0600 perms),
-# never written into this unit or the repo:
-# EnvironmentFile=/var/lib/erza/erza.env
-ExecStart=/usr/local/bin/erza daemon
+# Secrets are decrypted by the launcher into the daemon's environment at start
+# (ERZA_API_KEY, ERZA_DAEMON_TOKEN, ...); never written into this unit/repo:
+Environment=SOPS_AGE_KEY_FILE=/var/lib/erza/erza-age-key.txt
+ExecStart=/usr/local/bin/erza-run.sh
+# Fallback without SOPS (0600 EnvironmentFile only):
+#ExecStart=/usr/local/bin/erza daemon
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

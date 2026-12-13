@@ -1,0 +1,11 @@
+# SOPS creation rules for Erza secrets (ADR-0008).
+#
+# 1. Generate a passphrase-protected age key (or a plain key file on a VPS):
+#      age-keygen -p -o erza-age-key.txt
+#    It prints your PUBLIC key: age1q...
+# 2. Replace REPLACE_WITH_AGE_PUBLIC_KEY below with that age1q... value.
+#    The public key is not secret and may be committed. The private key
+#    file (erza-age-key.txt) must NEVER be committed (see .gitignore).
+creation_rules:
+  - path_regex: secrets\.env$
+    age: REPLACE_WITH_AGE_PUBLIC_KEY
