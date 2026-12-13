@@ -7,7 +7,7 @@ pub mod events;
 pub mod messages;
 pub mod redact;
 
-pub use config::{AgentConfig, Config, LoggingConfig, ProviderConfig, RuntimeConfig};
+pub use config::{AgentConfig, CollabConfig, Config, LoggingConfig, ProviderConfig, RuntimeConfig};
 pub use error::{CoreError, Result};
 pub use events::StreamEvent;
 pub use messages::{Message, Role, ToolCall, Usage};

@@ -35,6 +35,12 @@ pub struct ProviderConfig {
     pub temperature: Option<f64>,
     #[serde(default = "default_true")]
     pub streaming: bool,
+    /// Opt-in provider prompt caching: when true, requests carry a stable
+    /// per-profile `prompt_cache_key` so providers with prefix caching can
+    /// reuse the (stable) system-prompt prefix. Off by default; providers
+    /// that do not support the field ignore it (Phase 6).
+    #[serde(default)]
+    pub prompt_caching: bool,
 }
 
 fn default_key_env() -> String {
@@ -74,6 +80,33 @@ pub struct RuntimeConfig {
     /// Env var holding the daemon API token (never the token itself).
     #[serde(default = "default_daemon_token_env")]
     pub daemon_token_env: String,
+    /// Memory retrieval mode: "keyword" (FTS5), "semantic" (local TF-IDF
+    /// cosine over stored memories), or "hybrid" (semantic first, keyword
+    /// fill). Default "keyword" (Phase 6; ADR-0006 memory seam).
+    #[serde(default = "default_memory_mode")]
+    pub memory_search_mode: String,
+    /// Phase 9 hardening: maximum HTTP request body size for the daemon.
+    #[serde(default = "default_daemon_max_body")]
+    pub daemon_max_body_bytes: usize,
+    /// Phase 9 hardening: maximum prompt length accepted by POST /run.
+    #[serde(default = "default_daemon_max_prompt_chars")]
+    pub daemon_max_prompt_chars: usize,
+    /// Phase 9 hardening: maximum concurrent POST /run executions (429 beyond).
+    #[serde(default = "default_daemon_max_concurrent")]
+    pub daemon_max_concurrent_runs: usize,
+}
+
+fn default_memory_mode() -> String {
+    "keyword".to_string()
+}
+fn default_daemon_max_body() -> usize {
+    1_048_576
+}
+fn default_daemon_max_prompt_chars() -> usize {
+    20_000
+}
+fn default_daemon_max_concurrent() -> usize {
+    4
 }
 
 fn default_daemon_addr() -> String {
@@ -113,6 +146,52 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Collaboration integrations (Phase 10). Endpoints are URLs (often empty =
+/// not configured); tokens are referenced by env-var *name* only (ADR-0004)
+/// and resolved at dispatch time. `dry_run = true` (default) means planned
+/// payloads are produced locally and nothing is sent over the network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollabConfig {
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub sana_endpoint: String,
+    #[serde(default = "default_sana_token_env")]
+    pub sana_token_env: String,
+    #[serde(default)]
+    pub clickup_endpoint: String,
+    #[serde(default = "default_clickup_token_env")]
+    pub clickup_token_env: String,
+    #[serde(default)]
+    pub github_endpoint: String,
+    #[serde(default = "default_github_token_env")]
+    pub github_token_env: String,
+}
+
+fn default_sana_token_env() -> String {
+    "ERZA_SANA_TOKEN".to_string()
+}
+fn default_clickup_token_env() -> String {
+    "ERZA_CLICKUP_TOKEN".to_string()
+}
+fn default_github_token_env() -> String {
+    "ERZA_GITHUB_TOKEN".to_string()
+}
+
+impl Default for CollabConfig {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            sana_endpoint: String::new(),
+            sana_token_env: default_sana_token_env(),
+            clickup_endpoint: String::new(),
+            clickup_token_env: default_clickup_token_env(),
+            github_endpoint: String::new(),
+            github_token_env: default_github_token_env(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub agent: AgentConfig,
@@ -120,6 +199,8 @@ pub struct Config {
     pub runtime: RuntimeConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub collab: CollabConfig,
     /// Directory containing the loaded config file (for relative resolution). Not persisted.
     #[serde(skip)]
     pub config_dir: PathBuf,
@@ -168,6 +249,7 @@ impl Config {
                 max_tokens: default_max_tokens(),
                 temperature: None,
                 streaming: true,
+                prompt_caching: false,
             },
             runtime: RuntimeConfig {
                 data_dir: data_dir.clone(),
@@ -179,8 +261,13 @@ impl Config {
                 context_token_budget: default_context_budget(),
                 daemon_addr: default_daemon_addr(),
                 daemon_token_env: default_daemon_token_env(),
+                memory_search_mode: default_memory_mode(),
+                daemon_max_body_bytes: default_daemon_max_body(),
+                daemon_max_prompt_chars: default_daemon_max_prompt_chars(),
+                daemon_max_concurrent_runs: default_daemon_max_concurrent(),
             },
             logging: LoggingConfig::default(),
+            collab: CollabConfig::default(),
             config_dir: data_dir,
         }
     }
@@ -235,6 +322,17 @@ impl Config {
                 self.runtime.approval_mode = v;
             }
         }
+        if let Ok(v) = std::env::var("ERZA_PROMPT_CACHING") {
+            self.provider.prompt_caching = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("ERZA_MEMORY_SEARCH_MODE") {
+            if !v.is_empty() {
+                self.runtime.memory_search_mode = v;
+            }
+        }
+        if let Ok(v) = std::env::var("ERZA_COLLAB_DRY_RUN") {
+            self.collab.dry_run = v == "1" || v.eq_ignore_ascii_case("true");
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -275,6 +373,23 @@ impl Config {
                 self.runtime.approval_mode
             )));
         }
+        if !matches!(
+            self.runtime.memory_search_mode.as_str(),
+            "keyword" | "semantic" | "hybrid"
+        ) {
+            return Err(CoreError::Config(format!(
+                "runtime.memory_search_mode must be 'keyword', 'semantic' or 'hybrid', got '{}'",
+                self.runtime.memory_search_mode
+            )));
+        }
+        if self.runtime.daemon_max_body_bytes == 0
+            || self.runtime.daemon_max_prompt_chars == 0
+            || self.runtime.daemon_max_concurrent_runs == 0
+        {
+            return Err(CoreError::Config(
+                "runtime.daemon_max_* limits must all be >= 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -303,6 +418,14 @@ impl Config {
         }
     }
 
+    /// Resolve any named secret env var (collab tokens etc.). Never persisted/printed.
+    pub fn secret_from_env(&self, var_name: &str) -> Option<String> {
+        match std::env::var(var_name) {
+            Ok(v) if !v.trim().is_empty() => Some(v),
+            _ => None,
+        }
+    }
+
     /// Resolve the configured API key from its environment variable. Never persisted.
     pub fn api_key(&self) -> Option<String> {
         match std::env::var(&self.provider.api_key_env) {
@@ -314,7 +437,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} daemon_addr={} daemon_auth={}\nmax_turns: {} streaming: {}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} daemon_addr={} daemon_auth={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -330,6 +453,9 @@ impl Config {
             self.daemon_token().is_some(),
             self.runtime.max_turns,
             self.provider.streaming,
+            self.provider.prompt_caching,
+            self.runtime.memory_search_mode,
+            self.collab.dry_run,
         )
     }
 
@@ -362,6 +488,12 @@ mod tests {
         assert_eq!(cfg.provider.api_key_env, "ERZA_API_KEY");
         assert!(cfg.provider.streaming);
         assert!(!cfg.runtime.allow_write_tools);
+        // Phase 6/9/10 defaults for configs written before those fields existed.
+        assert!(!cfg.provider.prompt_caching);
+        assert_eq!(cfg.runtime.memory_search_mode, "keyword");
+        assert!(cfg.runtime.daemon_max_body_bytes >= 1);
+        assert!(cfg.collab.dry_run);
+        assert_eq!(cfg.collab.sana_token_env, "ERZA_SANA_TOKEN");
     }
 
     #[test]

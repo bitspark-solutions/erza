@@ -20,6 +20,10 @@ pub struct CompletionRequest {
     pub tools: Vec<ModelToolDef>,
     pub max_tokens: u32,
     pub temperature: Option<f64>,
+    /// Stable per-profile key enabling provider prefix caching (Phase 6).
+    /// `None` = do not send any cache hint. Adapters that support the field
+    /// (OpenAI-compatible `prompt_cache_key`) include it verbatim.
+    pub prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]

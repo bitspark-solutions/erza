@@ -106,6 +106,9 @@ impl OpenAiCompatProvider {
         if let Some(t) = req.temperature {
             body["temperature"] = serde_json::json!(t);
         }
+        if let Some(k) = &req.prompt_cache_key {
+            body["prompt_cache_key"] = serde_json::json!(k);
+        }
         if !req.tools.is_empty() {
             body["tools"] = serde_json::Value::Array(
                 req.tools
@@ -442,6 +445,27 @@ mod tests {
         assert_eq!(r.message.tool_calls.len(), 1);
         assert_eq!(r.message.tool_calls[0].name, "list_directory");
         assert_eq!(r.usage.unwrap().total_tokens, 5);
+    }
+
+    #[test]
+    fn build_body_includes_prompt_cache_key_only_when_set() {
+        let cfg = Config::default_for(std::path::PathBuf::from("data"));
+        let provider = OpenAiCompatProvider::new(&cfg).unwrap();
+        let base = CompletionRequest {
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_tokens: 16,
+            temperature: None,
+            prompt_cache_key: None,
+        };
+        let body = provider.build_body(&base, false);
+        assert!(body.get("prompt_cache_key").is_none(), "body: {body}");
+        let cached = CompletionRequest {
+            prompt_cache_key: Some("erza-erza".into()),
+            ..base
+        };
+        let body = provider.build_body(&cached, false);
+        assert_eq!(body["prompt_cache_key"], serde_json::json!("erza-erza"));
     }
 
     #[test]

@@ -87,7 +87,11 @@ TOML at `<data-dir>/config.toml` (written by `erza init`). The API key is
 referenced by env-var name (`provider.api_key_env`, default `ERZA_API_KEY`) —
 secrets never live in config files. Overrides: `ERZA_PROVIDER_NAME`,
 `ERZA_BASE_URL`, `ERZA_MODEL`, `ERZA_WORKSPACE`, `ERZA_ALLOW_WRITE_TOOLS`,
-`ERZA_DATA_DIR`. Write tools stay disabled until `allow_write_tools = true`.
+`ERZA_PROMPT_CACHING`, `ERZA_MEMORY_SEARCH_MODE`, `ERZA_DATA_DIR`.
+`provider.prompt_caching = true` sends a stable per-profile
+`prompt_cache_key`; `runtime.memory_search_mode` selects keyword/semantic/
+hybrid memory retrieval. Write tools stay disabled until
+`allow_write_tools = true`.
 
 ### Secrets (SOPS simple secret, optional)
 

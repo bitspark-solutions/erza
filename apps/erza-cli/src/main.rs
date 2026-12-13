@@ -221,7 +221,7 @@ fn build_agent(cfg: &Config, storage: Arc<Storage>, no_stream: bool) -> Result<A
         .collect();
     let ctx = ContextBuilder::new(system, skills_index, cfg.runtime.context_token_budget);
     let tool_ctx = tool_context(cfg);
-    Ok(AgentLoop::new(
+    let mut agent = AgentLoop::new(
         provider,
         registry,
         storage,
@@ -233,7 +233,12 @@ fn build_agent(cfg: &Config, storage: Arc<Storage>, no_stream: bool) -> Result<A
         cfg.provider.streaming && !no_stream,
         cfg.provider.max_tokens,
         cfg.provider.temperature,
-    ))
+    );
+    agent.set_memory_search_mode(cfg.runtime.memory_search_mode.clone());
+    if cfg.provider.prompt_caching {
+        agent.set_prompt_cache_key(Some(format!("erza-{}", cfg.agent.profile_id)));
+    }
+    Ok(agent)
 }
 
 async fn stream_printer(mut rx: mpsc::Receiver<StreamEvent>) -> tokio::task::JoinHandle<()> {
@@ -929,7 +934,12 @@ fn cmd_memory(config_path: Option<&Path>, action: MemoryAction) -> Result<()> {
         }
         MemoryAction::Search { query } => {
             let hits = storage
-                .search_memory(&cfg.agent.profile_id, &query, 10)
+                .search_memory_mode(
+                    &cfg.agent.profile_id,
+                    &query,
+                    10,
+                    &cfg.runtime.memory_search_mode,
+                )
                 .map_err(|e| anyhow!(e))?;
             if hits.is_empty() {
                 println!("no matches");

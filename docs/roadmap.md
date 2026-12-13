@@ -10,9 +10,9 @@ Status as of Milestone 1 (2026-12-11). Phase definitions per spec §11.
 | 3 — Agent loop | Multi-turn loop, tool cycle, caps, cancellation | ✅ Done (mock-tested incl. streaming events) |
 | 4 — Tool execution | Registry, schemas, dispatch, file tools, permissions | ✅ Done for file tools; shell tool deferred to Phase 7 gates |
 | 5 — Persistence & memory | SQLite, migrations, sessions, resume, FTS memory | ✅ Done (reopen/resume tested) |
-| 6 — Context & efficiency | Summarization compression, prompt-caching flags, usage analytics | 🔶 In progress: budget selection + extractive summary of dropped history; `erza usage` analytics; provider cache flags deferred. Vector retrieval (Qdrant-class) trigger-based per ADR-0006 |
+| 6 — Context & efficiency | Summarization compression, prompt-caching flags, usage analytics | ✅ Done: budget + extractive summary; `erza usage`; opt-in `provider.prompt_caching` (`prompt_cache_key` per profile, OpenAI-compat); memory modes keyword/semantic/hybrid (local TF-IDF behind ADR-0006 seam) |
 | 7 — Security & reliability | Approvals UX, shell safety, process limits, graceful shutdown | 🔶 In progress: jail/permissions/redaction done; interactive write/shell approvals + argv-only shell tool (ADR-0007) |
-| 8 — Erza identity | SOUL.md, coordinator skills, dry-run scenarios | ✅ SOUL.md + example skill shipped; scenario tests next |
+| 8 — Erza identity | SOUL.md, coordinator skills, dry-run scenarios | ✅ Done: SOUL.md + example skill; `tests/scenarios.rs` dry-run e2e (write/shell denied by default, allowed writes jailed, memory recall, resume) |
 | 9 — Daemon & service | Long-running mode, health, local API, systemd | 🔶 In progress: `erza daemon` loopback HTTP API + token auth + graceful shutdown (mock-tested offline). VPS deployment deferred — owner confirmed Sana lives on the VPS; no access/key available yet (see `docs/infrastructure.md`) |
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | ⬜ Blocked on Phases 6–9 + Sana interface inspection |
 | 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | ⬜ As needed |
@@ -33,6 +33,9 @@ event transport, workflow engine, project graph) revisited at Phases 6/9/10.
    deployment alongside Sana — **deferred: Sana already lives on the VPS and
    no access path has been provided**; Erza deployment package (binary +
    `scripts/erza.service`) is prepared for when access exists.
-3. Finish Phase 6: provider-aware prompt-caching flags; semantic retrieval
-   behind the memory seam when keyword search demonstrably misses.
-4. Finish Phase 9: daemon hardening (request limits, structured access logs).
+3. Finish Phase 9: daemon hardening (request limits, structured access logs).
+4. Phase 10 development (local-first): SQLite outbox events, dry-run
+   Sana/ClickUp/GitHub payload planners + transports; live activation waits
+   on endpoints/credentials below.
+5. Phase 11 development: interval scheduler in daemon; MCP/plugins remain
+   trigger-based seams (ADR-0006).

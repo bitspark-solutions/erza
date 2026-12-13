@@ -24,6 +24,8 @@ pub struct AgentLoop {
     streaming: bool,
     max_tokens: u32,
     temperature: Option<f64>,
+    memory_search_mode: String,
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,7 +64,20 @@ impl AgentLoop {
             streaming,
             max_tokens,
             temperature,
+            memory_search_mode: "keyword".to_string(),
+            prompt_cache_key: None,
         }
+    }
+
+    /// Memory retrieval mode: "keyword" | "semantic" | "hybrid" (Phase 6).
+    pub fn set_memory_search_mode(&mut self, mode: impl Into<String>) {
+        self.memory_search_mode = mode.into();
+    }
+
+    /// Stable prompt-cache key sent with every request when caching is
+    /// enabled in config; `None` disables the hint (Phase 6).
+    pub fn set_prompt_cache_key(&mut self, key: Option<String>) {
+        self.prompt_cache_key = key;
     }
 
     fn check_cancelled(&self, cancel: &Option<watch::Receiver<bool>>) -> Result<()> {
@@ -112,7 +127,7 @@ impl AgentLoop {
             // History for context excludes nothing: ContextBuilder applies the budget.
             let memory_hits = self
                 .storage
-                .search_memory(&self.profile_id, user_input, 5)
+                .search_memory_mode(&self.profile_id, user_input, 5, &self.memory_search_mode)
                 .unwrap_or_default();
             let mut messages = self.context.build(&history, &memory_hits);
 
@@ -121,6 +136,7 @@ impl AgentLoop {
                 tools: tools.clone(),
                 max_tokens: self.max_tokens,
                 temperature: self.temperature,
+                prompt_cache_key: self.prompt_cache_key.clone(),
             };
 
             let response = if self.streaming {

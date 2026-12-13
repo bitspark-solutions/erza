@@ -106,6 +106,8 @@ impl LlmProvider for MockProvider {
 /// conversation, so it works across process restarts.
 /// - If the last user message contains `TOOL_DEMO` and no tool result exists yet,
 ///   emits a `list_directory` call for ".".
+/// - `WRITE_DEMO` -> `write_file` (scenario-output.txt); `SHELL_DEMO` ->
+///   `run_command` whoami (Phase 8 dry-run scenarios).
 /// - After a tool result, replies with its first line.
 /// - Otherwise echoes the last user message.
 pub struct EchoMock {
@@ -155,6 +157,21 @@ impl LlmProvider for EchoMock {
             .find(|m| m.role == Role::User)
             .and_then(|m| m.content.clone())
             .unwrap_or_default();
+        if last_user.contains("WRITE_DEMO") && !has_tool_result {
+            return Ok(MockProvider::tool_call_response(
+                "write_file",
+                serde_json::json!({
+                    "path": "scenario-output.txt",
+                    "content": "written by scenario\n",
+                }),
+            ));
+        }
+        if last_user.contains("SHELL_DEMO") && !has_tool_result {
+            return Ok(MockProvider::tool_call_response(
+                "run_command",
+                serde_json::json!({ "command": "whoami", "args": [] }),
+            ));
+        }
         if last_user.contains("TOOL_DEMO") && !has_tool_result {
             return Ok(MockProvider::tool_call_response(
                 "list_directory",
