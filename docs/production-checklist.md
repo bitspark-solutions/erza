@@ -55,8 +55,13 @@ session (key auth, `BatchMode`, no sudo/changes): Ubuntu 25.04, `x86_64`,
 4 cores, 7.6 GiB RAM (4.4 GiB available), 25G disk free, systemd present,
 port 4319 free, no Rust toolchain (build binary locally), Sana =
 `hermes-gateway.service` (must not be modified). Full facts in
-`docs/infrastructure.md`. **Deployment itself is pending owner go-ahead
-for the sudo install steps below.**
+`docs/infrastructure.md`. **Deployment approved by owner (2026-12-15)** —
+in progress: Linux release binary built locally via Docker
+(`rust:1-bookworm`, ELF verified, SHA256 `2A6811CD…256B0`); passwordless
+sudo confirmed; outbound HTTPS to OpenRouter OK (200); `age` is in apt,
+`sops` is not (install official release binary during deployment).
+Secrets provisioning (age key + `secrets.enc.env`) is the remaining local
+step before the install session.
 
 | Item | Detail |
 |---|---|
@@ -119,12 +124,14 @@ Loss of both = re-create provider keys; no other state depends on them.
 
 ## 5. Decisions needed from the owner
 
-- [ ] Provider + model + rough budget (defaults in §1 unless changed)
-- [ ] Daemon write/shell policy — recommendation: keep `deny` (per-call
-      approvals are an interactive-CLI feature; headless daemon approvals
-      are intentionally not exposed yet)
-- [ ] Seed schedules (e.g. daily heartbeat/review) or none at first
-- [ ] Phase 10 order: Sana first, ClickUp/GitHub later (recommended)
+- [x] Provider + model + rough budget — OpenRouter `openai/gpt-4o-mini`
+      (default, live-verified 2026-12-15; swap is config-only)
+- [x] Daemon write/shell policy — **`deny`** (owner decision 2026-12-15;
+      per-call approvals are an interactive-CLI feature; headless daemon
+      approvals are intentionally not exposed yet)
+- [x] Seed schedules — **none at first** (owner decision 2026-12-15)
+- [x] Phase 10 order — **Sana first**, ClickUp/GitHub later (owner
+      decision 2026-12-15)
 
 ## 6. Activation verification sequence (after items above)
 
