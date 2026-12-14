@@ -1,0 +1,127 @@
+# Setup needed — resource activation checklist
+
+Everything in this document is **configuration/resources only**. The Erza
+codebase is development-complete (Phases 0–11, see `docs/roadmap.md`); each
+item below unblocks activation of an already-built, already-tested feature.
+Check items off in order.
+
+> **Security rule for this whole list:** never paste real secrets (API keys,
+> tokens, passwords, private keys) into chat, git, or logs. Put values
+> directly into the local/VPS secret store (SOPS flow, ADR-0008) and only
+> report that they are set — `erza doctor` / `config show` prove presence
+> (`*_present=true`) without printing values.
+
+## 1. LLM provider key — unblocks live smoke test
+
+| Item | Detail |
+|---|---|
+| Provider account | e.g. OpenRouter (default config) or OpenAI direct; add small credit (~$5 is plenty for smoke tests) |
+| API key | Create a named key (e.g. `erza-local`); store as `ERZA_API_KEY` |
+| Decision | Provider + model (default ready: `https://openrouter.ai/api/v1`, `openai/gpt-4o-mini` — tool-calling capable) and expected spend |
+
+Provision locally (choose one):
+
+```powershell
+# Option A: this terminal only
+$env:ERZA_API_KEY = 'sk-or-...'
+.\target\debug\erza.exe doctor
+
+# Option B: SOPS at rest (recommended; see ADR-0008 / README "Secrets")
+age-keygen -p -o erza-age-key.txt     # once; paste age1q... public key into .sops.yaml
+copy secrets.env.example secrets.env  # fill ERZA_API_KEY locally (gitignored)
+.\scripts\encrypt-secrets.ps1
+. .\scripts\load-secrets.ps1
+.\target\debug\erza.exe doctor        # expect [PASS] provider credentials
+```
+
+**Done when:** streaming prompt replies in real time and a tool prompt
+(e.g. “Use list_directory to show the workspace files”) produces a real
+tool call + summarised result. Report only redacted output (`doctor`,
+token totals from `erza usage`).
+
+## 2. VPS access + inspection — unblocks 24/7 deployment next to Sana
+
+| Item | Detail |
+|---|---|
+| SSH access | Host/IP, username, auth method (key preferred). Passwords/keys are installed by the owner directly on the machine — never pasted into chat |
+| Privileges | sudo for installing binary/unit and `sops`/`age`; create user `erza` |
+| Inspection output | Run the read-only commands in `docs/infrastructure.md` and record: OS/arch, RAM/disk, systemd present?, free loopback port 4319?, outbound HTTPS reachable |
+| Sana facts (confirm, never modify) | Service name, install/data paths (collision avoidance only), localhost port/endpoint Erza may call, her actual handoff/API contract if one exists |
+
+Deployment itself (already prepared in repo):
+
+```bash
+# On the VPS, as documented in scripts/erza.service:
+sudo useradd --system --home /var/lib/erza erza 2>/dev/null || true
+sudo install -m 0755 erza-binary /usr/local/bin/erza
+sudo install -m 0755 scripts/erza-run.sh /usr/local/bin/erza-run.sh
+# Secrets: /var/lib/erza/secrets.enc.env (encrypted) + age key 0600 owned by erza
+sudo cp scripts/erza.service /etc/systemd/system/erza.service
+sudo systemctl daemon-reload && sudo systemctl enable --now erza
+```
+
+**Done when:** `curl localhost:4319/health` (from the VPS) returns ok with
+limits reported, and `journalctl -u erza` shows clean startup/shutdown.
+
+## 3. Phase 10 live integrations — currently dry-run complete
+
+Code is local-first complete (`docs/architecture/collaboration.md`):
+outbox events dispatch to file/HTTPS, planners for Sana/ClickUp/GitHub.
+Activation needs only config (`[collab]` in `config.toml`) + secrets:
+
+| Integration | Needed | Secret env var |
+|---|---|---|
+| Sana handoff | Endpoint URL she accepts + contract confirmation for `erza.handoff.v1` (or her real contract) | `ERZA_SANA_TOKEN` |
+| ClickUp (optional, deferrable) | API token + target list endpoint/ID | `ERZA_CLICKUP_TOKEN` |
+| GitHub (optional, deferrable) | Fine-grained token (issues write) + `owner/repo` issues endpoint | `ERZA_GITHUB_TOKEN` |
+| Event receiver (generic) | HTTPS URL accepting posted outbox event JSON (loopback HTTP allowed for same-host receivers) | named by `--token-env`, default `ERZA_SANA_TOKEN` |
+
+Then set endpoints + `dry_run = false`, and:
+
+```bash
+erza collab plan sana "Title" --description "…" --criterion "…"   # dry-run preview
+erza events dispatch --url <endpoint>                              # live, bearer from token env
+erza events list --pending                                         # verify drained / dead-letters
+```
+
+**Done when:** one real handoff/task is accepted by the receiver and the
+matching outbox events show `status=sent`.
+
+## 4. Secrets inventory (all via SOPS, ADR-0008)
+
+| Env var | Used by | Local | VPS |
+|---|---|---|---|
+| `ERZA_API_KEY` | LLM provider | `secrets.env` | `secrets.enc.env` + age key (0600) |
+| `ERZA_DAEMON_TOKEN` | daemon API auth (`x-erza-token`) | optional locally | required on VPS |
+| `ERZA_SANA_TOKEN` | Sana dispatch bearer | optional | when Phase 10 live |
+| `ERZA_CLICKUP_TOKEN` | ClickUp planner/dispatch | optional | optional |
+| `ERZA_GITHUB_TOKEN` | GitHub planner/dispatch | optional | optional |
+
+Back up the age passphrase/key in a password manager (ideally two copies).
+Loss of both = re-create provider keys; no other state depends on them.
+
+## 5. Decisions needed from the owner
+
+- [ ] Provider + model + rough budget (defaults in §1 unless changed)
+- [ ] Daemon write/shell policy — recommendation: keep `deny` (per-call
+      approvals are an interactive-CLI feature; headless daemon approvals
+      are intentionally not exposed yet)
+- [ ] Seed schedules (e.g. daily heartbeat/review) or none at first
+- [ ] Phase 10 order: Sana first, ClickUp/GitHub later (recommended)
+
+## 6. Activation verification sequence (after items above)
+
+1. `erza doctor` — credentials PASS locally and on VPS (`*_present=true`)
+2. Live streaming prompt + tool-call prompt (local, then VPS)
+3. `erza usage` — tokens recorded against the real provider/model
+4. Daemon: `/health`, authenticated `/run`, `/sessions`; oversized prompt → 413
+5. Scheduler: add a 1-minute test job, confirm `scheduled:<name>` session runs
+6. Phase 10: `collab plan` dry-run → live dispatch → receiver confirms receipt
+7. Restart VPS service; confirm graceful shutdown/startup in journal
+
+## Suggested order
+
+1. Provider key (§1) — ~15 minutes, proves the live LLM path locally
+2. VPS access + inspection (§2) — deploy alongside Sana, untouched
+3. Sana endpoint/token (§3) — first live handoff
+4. ClickUp/GitHub (§3) — only if/when wanted

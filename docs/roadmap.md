@@ -30,6 +30,10 @@ event transport, workflow engine, project graph) revisited at Phases 6/9/10.
 
 ## Remaining work = resource activation only (no code changes)
 
+Full owner checklist: **`docs/setup-needed.md`** (provider key, VPS access +
+inspection, Sana/ClickUp/GitHub endpoints and tokens, decisions, verification
+sequence).
+
 1. Live-provider smoke test with a real `ERZA_API_KEY` (`doctor` → streaming
    `run` → tool demo) — **parked on the key itself**; load it via env or the
    SOPS flow (ADR-0008) and everything else is ready.
