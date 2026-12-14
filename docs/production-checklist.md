@@ -139,7 +139,12 @@ Loss of both = re-create provider keys; no other state depends on them.
 ## 5. Decisions needed from the owner
 
 - [x] Provider + model + rough budget — OpenRouter `openai/gpt-4o-mini`
-      (default, live-verified 2026-12-15; swap is config-only)
+      (default, live-verified 2026-12-15; swap is config-only).
+      **Updated 2026-12-15:** VPS switched to free
+      `nvidia/nemotron-3.5-super-vl:free` for now (owner direction; $0
+      pricing, tools verified live — 7 tool calls/8 turns on the test
+      prompt, chattier than gpt-4o-mini). Local profile and repo default
+      remain `gpt-4o-mini`; reverting is a one-line VPS config change.
 - [x] Daemon write/shell policy — **`deny`** (owner decision 2026-12-15;
       per-call approvals are an interactive-CLI feature; headless daemon
       approvals are intentionally not exposed yet)
@@ -150,15 +155,16 @@ Loss of both = re-create provider keys; no other state depends on them.
 ## 6. Activation verification sequence (after items above)
 
 1. ✅ `erza doctor` — credentials PASS locally and on VPS (via launcher)
-2. ✅ Live prompts local (identity + tool call, 2026-12-15); live `/run` on VPS
-   (streaming/tool prompt on VPS optional follow-up)
+2. ✅ Live prompts local (identity + tool call, 2026-12-15); live `/run`
+   tool prompt on VPS (2026-12-15, free Nemotron: `tool_calls_made=7`)
 3. ✅ `erza usage` — VPS first run recorded 639 tokens (post-fix); local
    re-verification with one fresh prompt still recommended
 4. ✅ Daemon: `/health` ok, authenticated `/run` 200, unauth `/sessions` 401
    (oversized-prompt 413 is unit-tested; live probe optional)
 5. ⏳ Scheduler: add a 1-minute test job, confirm `scheduled:<name>` session runs
 6. ⏳ Phase 10: `collab plan` dry-run → live dispatch → receiver confirms receipt
-7. ⏳ Restart VPS service; confirm graceful shutdown/startup in journal
+7. ✅ Restart VPS service (2026-12-15 model switch): restart succeeded,
+   service `active`, `doctor` all-pass, live `/run` 200 after restart
 
 ## Suggested order
 

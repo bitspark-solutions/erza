@@ -68,6 +68,14 @@ Single-purpose clean SSH sessions (key auth, `BatchMode`), Sana untouched:
   streamed usage accounting confirmed against the real provider);
   unauthenticated `/sessions` → 401; bound `127.0.0.1:4319` only;
   journal shows clean startup.
+- **Model switch (2026-12-15, owner direction):** VPS `provider.model`
+  changed from paid `openai/gpt-4o-mini` to free
+  `nvidia/nemotron-3.5-super-vl:free` ($0/$0 on OpenRouter, `tools`
+  supported). One-line config edit (as `erza` user, ownership preserved) +
+  `systemctl restart` (also verifies §6 step 7). Live tool test:
+  `tool_calls_made=7, turns_used=8, total_tokens=10433` — works, but more
+  tool-happy than gpt-4o-mini (1 call / 2 turns locally). Local profile
+  and repo default remain `gpt-4o-mini`.
 - **Secrets backend:** standalone SOPS+age per ADR-0008 (decision
   2026-12-15). Keystone (M2-live on this host) migration deferred to its
   M3 service identities; Erza startup must not depend on OpenBao unseal
