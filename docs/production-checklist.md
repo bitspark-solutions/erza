@@ -13,6 +13,15 @@ Check items off in order.
 
 ## 1. LLM provider key — unblocks live smoke test
 
+**Status: ✅ DONE (2026-12-15)** — live via OpenRouter
+(`openai/gpt-4o-mini`): `doctor` all-pass; identity prompt succeeded
+(session `66fa5a6d-cc70-4e20-8022-b25e424f3ce1`); real tool-call smoke test
+succeeded (session `5731912b-1203-4daa-9e95-22a56857fda2`: `list_directory`
+call → tool result → summary persisted). Note: streamed token accounting
+had a bug (usage-only chunk clobbered by the synthetic `[DONE]` event in
+`collect_stream`) recording 0 tokens for those early calls — fixed with
+regression tests; re-verify §6 step 3 with one fresh live prompt.
+
 | Item | Detail |
 |---|---|
 | Provider account | e.g. OpenRouter (default config) or OpenAI direct; add small credit (~$5 is plenty for smoke tests) |
@@ -40,6 +49,14 @@ tool call + summarised result. Report only redacted output (`doctor`,
 token totals from `erza usage`).
 
 ## 2. VPS access + inspection — unblocks 24/7 deployment next to Sana
+
+**Status: inspection ✅ DONE (2026-12-15)** — single clean read-only SSH
+session (key auth, `BatchMode`, no sudo/changes): Ubuntu 25.04, `x86_64`,
+4 cores, 7.6 GiB RAM (4.4 GiB available), 25G disk free, systemd present,
+port 4319 free, no Rust toolchain (build binary locally), Sana =
+`hermes-gateway.service` (must not be modified). Full facts in
+`docs/infrastructure.md`. **Deployment itself is pending owner go-ahead
+for the sudo install steps below.**
 
 | Item | Detail |
 |---|---|

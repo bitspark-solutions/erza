@@ -1,16 +1,16 @@
 # Erza Runtime roadmap
 
-Status as of 2026-12-13: **development phases complete** (Phases 0–11 built
-and tested offline with the mock provider; see per-phase status). Remaining
-work is resource activation only — real API key, VPS access, live
-endpoint/token configuration — no code changes required. Phase definitions
-per spec §11.
+Status as of 2026-12-15: **development phases complete** (Phases 0–11 built
+and tested; live provider verified locally; VPS inspected read-only).
+Remaining work is resource activation — VPS deployment (pending owner
+go-ahead for sudo steps) and live endpoint/token configuration. Phase
+definitions per spec §11.
 
 | Phase | Scope | Status |
 |---|---|---|
 | 0 — Discovery & architecture | Hermes study (REA + source), infra report, ADRs, this roadmap | ✅ Done (`docs/hermes-study.md`, `docs/infrastructure.md`, ADRs 0001–0005) |
 | 1 — Rust foundation | Workspace, core types, config, errors, logging, CLI, doctor | ✅ Done |
-| 2 — LLM integration | Provider trait, OpenAI-compatible adapter, streaming, usage, mock tests | ✅ Done (mock + SSE parser tested; no live call yet — needs `ERZA_API_KEY`) |
+| 2 — LLM integration | Provider trait, OpenAI-compatible adapter, streaming, usage, mock tests | ✅ Done (mock + SSE parser tested; **live-verified 2026-12-15** via OpenRouter `openai/gpt-4o-mini`: identity prompt + real tool-call cycle; streamed-usage `[DONE]`-clobber bug found & fixed with regression tests) |
 | 3 — Agent loop | Multi-turn loop, tool cycle, caps, cancellation | ✅ Done (mock-tested incl. streaming events) |
 | 4 — Tool execution | Registry, schemas, dispatch, file tools, permissions | ✅ Done for file tools; shell tool deferred to Phase 7 gates |
 | 5 — Persistence & memory | SQLite, migrations, sessions, resume, FTS memory | ✅ Done (reopen/resume tested) |
@@ -34,12 +34,15 @@ Full owner checklist: **`docs/production-checklist.md`** (provider key, VPS acce
 inspection, Sana/ClickUp/GitHub endpoints and tokens, decisions, verification
 sequence).
 
-1. Live-provider smoke test with a real `ERZA_API_KEY` (`doctor` → streaming
-   `run` → tool demo) — **parked on the key itself**; load it via env or the
-   SOPS flow (ADR-0008) and everything else is ready.
-2. VPS read-only inspection (commands in `docs/infrastructure.md`) and
-   deployment alongside Sana — **parked on access**; deployment package
-   (binary + `scripts/erza.service` + `scripts/erza-run.sh`) is ready.
+1. Live-provider smoke test — ✅ **done 2026-12-15** (OpenRouter
+   `openai/gpt-4o-mini`; identity + tool-call sessions persisted). One
+   follow-up: re-run a short live prompt to confirm non-zero rows in
+   `erza usage` after the streamed-usage fix.
+2. VPS read-only inspection — ✅ **done 2026-12-15** (see
+   `docs/infrastructure.md`); deployment alongside Sana is **pending
+   owner go-ahead** for sudo steps. Deployment package
+   (binary + `scripts/erza.service` + `scripts/erza-run.sh`) is ready;
+   build the release binary locally (no Rust on the VPS).
 3. Phase 10 live activation — **parked on endpoints/tokens**: set `[collab]`
    endpoints + token env vars, `dry_run = false`; dispatch via
    `erza events dispatch --url ...`. Confirm the live Sana contract at

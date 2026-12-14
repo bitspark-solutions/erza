@@ -73,8 +73,21 @@ pub async fn collect_stream(mut stream: EventStream) -> Result<CompletionRespons
                 finish_reason: fr,
                 usage: u,
             } => {
-                finish_reason = fr;
-                usage = u;
+                // Providers emit several terminal events in sequence: a
+                // finish_reason chunk, an optional usage-only chunk
+                // (`choices: []` + `usage`, enabled via
+                // `stream_options.include_usage`), then the synthetic
+                // `[DONE]` marker. The `[DONE]` event carries
+                // `usage: None` and a guessed finish reason, so it must
+                // never clobber a real finish reason or reported usage
+                // seen earlier. Keep the first finish reason and the
+                // last usage actually reported.
+                if finish_reason.is_none() {
+                    finish_reason = fr;
+                }
+                if u.is_some() {
+                    usage = u;
+                }
             }
         }
     }
@@ -109,5 +122,89 @@ pub fn build_provider(config: &Config) -> Result<Arc<dyn LlmProvider>> {
         other => Err(ProviderError::Config(format!(
             "unknown provider '{other}' (expected 'openai-compatible' or 'mock')"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(prompt: u64, completion: u64, total: u64) -> Usage {
+        Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+        }
+    }
+
+    fn stream_of(events: Vec<StreamEvent>) -> EventStream {
+        Box::pin(futures_util::stream::iter(
+            events.into_iter().map(Ok).collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Regression: OpenRouter/OpenAI send, with `include_usage`, a
+    /// finish_reason chunk (no usage), then a usage-only chunk, then the
+    /// synthetic `[DONE]` event (`usage: None`, guessed reason "stop").
+    /// Folding must keep the reported usage and the real finish reason.
+    #[tokio::test]
+    async fn collect_preserves_usage_before_synthetic_done() {
+        let resp = collect_stream(stream_of(vec![
+            StreamEvent::TextDelta("hi".into()),
+            StreamEvent::Done {
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+            StreamEvent::Done {
+                finish_reason: None,
+                usage: Some(usage(11, 4, 15)),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+        ]))
+        .await
+        .unwrap();
+        let u = resp.usage.expect("usage must survive the [DONE] event");
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.total_tokens),
+            (11, 4, 15)
+        );
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.message.content.as_deref(), Some("hi"));
+    }
+
+    #[tokio::test]
+    async fn collect_preserves_tool_finish_reason_over_synthetic_done() {
+        let resp = collect_stream(stream_of(vec![
+            StreamEvent::Done {
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+            },
+            StreamEvent::Done {
+                finish_reason: None,
+                usage: Some(usage(20, 3, 23)),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+        ]))
+        .await
+        .unwrap();
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.usage.unwrap().total_tokens, 23);
+    }
+
+    #[tokio::test]
+    async fn collect_keeps_single_done_usage() {
+        let resp = collect_stream(stream_of(vec![StreamEvent::Done {
+            finish_reason: Some("stop".into()),
+            usage: Some(usage(1, 2, 3)),
+        }]))
+        .await
+        .unwrap();
+        assert_eq!(resp.usage.unwrap().total_tokens, 3);
     }
 }

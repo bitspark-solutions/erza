@@ -476,6 +476,58 @@ mod tests {
         assert!(matches!(ev[0], StreamEvent::Done { .. }));
     }
 
+    /// Full realistic OpenRouter/OpenAI streamed sequence with
+    /// `stream_options.include_usage`: payload chunks, finish chunk,
+    /// usage-only chunk (`choices: []`), then `[DONE]`. Folding the
+    /// parsed events must yield the reported usage (regression: the
+    /// synthetic `[DONE]` event used to overwrite it with `None`,
+    /// recording 0 tokens for every live call).
+    #[tokio::test]
+    async fn sse_sequence_with_usage_only_chunk_folds_to_reported_usage() {
+        let payloads = [
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}"#,
+            "[DONE]",
+        ];
+        let mut events = Vec::new();
+        for p in payloads {
+            events.extend(parse_sse_chunk(p).unwrap());
+        }
+        let resp = crate::provider::collect_stream(Box::pin(futures_util::stream::iter(
+            events.into_iter().map(Ok).collect::<Vec<_>>(),
+        )))
+        .await
+        .unwrap();
+        let u = resp.usage.expect("usage-only chunk must be captured");
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.total_tokens),
+            (11, 4, 15)
+        );
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.message.content.as_deref(), Some("hi"));
+    }
+
+    /// Some providers attach usage to the finish chunk itself instead of
+    /// a separate usage-only chunk; `[DONE]` afterwards must not erase it.
+    #[tokio::test]
+    async fn sse_usage_on_finish_chunk_survives_done_marker() {
+        let payloads = [
+            r#"{"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"#,
+            "[DONE]",
+        ];
+        let mut events = Vec::new();
+        for p in payloads {
+            events.extend(parse_sse_chunk(p).unwrap());
+        }
+        let resp = crate::provider::collect_stream(Box::pin(futures_util::stream::iter(
+            events.into_iter().map(Ok).collect::<Vec<_>>(),
+        )))
+        .await
+        .unwrap();
+        assert_eq!(resp.usage.unwrap().total_tokens, 9);
+    }
+
     #[test]
     fn parses_sse_tool_delta() {
         let ev = parse_sse_chunk(

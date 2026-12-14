@@ -12,25 +12,38 @@
 | Python / Node | 3.11.15 / v24.15.0 (Hermes reference only; Erza runtime needs neither) |
 | crates.io | reachable (`cargo search` succeeded); versions resolved at build time |
 
-## VPS status: NOT INSPECTED (explicit unknown)
+## VPS status: INSPECTED read-only (2026-12-15), deployment pending owner go-ahead
 
-Confirmed by the project owner (2026-12-11): **Sana already lives on the VPS**,
-and no real LLM API key is available right now. No VPS host/credentials/access
-path have been provided in this environment, so nothing here claims VPS facts
-and no deployment or live-provider test has been performed.
+One clean owner-authorized SSH session (`ubuntu@vps1.bitsparksolutions.com`,
+key auth, `BatchMode`, no password prompts, no sudo, no changes, no retries)
+ran only the documented read-only checks below. Results:
 
-Consequences already reflected in the roadmap:
+| Item | Value |
+|---|---|
+| Host | `vps-7f9e33d9`, user `ubuntu`, `x86_64` |
+| OS | Ubuntu 25.04 |
+| CPU / RAM | 4 cores; 7.6 GiB RAM (3.2 GiB used, 4.4 GiB available); 4.0 GiB swap (2.8 GiB used) |
+| Disk | `/dev/sda1` 72G total, 25G available (66% used) |
+| Rust | **no `rustc`/`cargo`** — build the release binary locally and copy it (or install Rustup at deployment time) |
+| systemd | present (257) |
+| Port 4319 | **not listening — free** for Erza's loopback daemon |
+| Erza dirs | no `~/.local/share/erza`, no `/var/lib/erza` (clean install) |
+| Sana | runs as `hermes-gateway.service` ("Sana Gateway - Messaging Platform Integration", active/running); other listeners include 22, 80, 443, 8000, 9090; `hermes` on `127.0.0.1:59333`, `opencode` on `127.0.0.1:49374` (owners hidden without sudo) |
 
-- Development continues **offline with the mock provider** (all tests pass
-  with zero network/credentials); the live-provider smoke test is deferred
-  until a key exists.
-- Sana's deployment was not inspected and must not be modified — only the
-  non-interference design constraint applies: separate data dir, database,
-  workspace, config, env vars, binary, and service unit for Erza.
+Non-interference constraints (unchanged, now evidence-based):
+
+- Sana's deployment was inventoried by service name/listener only and must
+  not be modified — Erza gets a separate data dir, database, workspace,
+  config, env vars, binary, user, and service unit.
 - Erza's daemon (Phase 9) binds **loopback only** with token auth, so it
-  cannot collide with Sana's listeners or reverse proxies.
+  cannot collide with Sana's listeners or reverse proxies. Port 4319 is
+  confirmed free.
+- Deployment beyond inspection (creating the `erza` user, installing the
+  binary/`sops`/`age`/systemd unit, provisioning secrets) needs the
+  owner's explicit go-ahead for sudo steps — not yet given.
 
-Before deploying to the VPS, run read-only checks and record results here:
+Before deploying to the VPS, re-run these read-only checks and record
+changes here:
 
 ```bash
 cat /etc/os-release; uname -m; nproc; free -h; df -h
