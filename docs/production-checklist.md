@@ -61,7 +61,13 @@ in progress: Linux release binary built locally via Docker
 sudo confirmed; outbound HTTPS to OpenRouter OK (200); `age` is in apt,
 `sops` is not (install official release binary during deployment).
 Secrets provisioning (age key + `secrets.enc.env`) is the remaining local
-step before the install session.
+step before the install session. **Secrets backend decision (owner,
+2026-12-15):** Keystone evaluated — it is M2-live on this same VPS
+(SOPS + OpenBao Transit, scoped tokens proven) and would work — but Erza
+uses the standalone age flow now (ADR-0008) so her startup never depends
+on OpenBao being unsealed after a reboot. Migrate to Keystone when its
+M3 service identities land. (Keystone's own pending item, unrelated to
+Erza: move the OpenBao bootstrap file to the owner's password manager.)
 
 | Item | Detail |
 |---|---|
