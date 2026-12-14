@@ -8,4 +8,4 @@
 #    file (erza-age-key.txt) must NEVER be committed (see .gitignore).
 creation_rules:
   - path_regex: secrets\.env$
-    age: REPLACE_WITH_AGE_PUBLIC_KEY
+    age: age1jj6gye39pkhsdp95ntxepxqlr5jp76dyxfzwyzzd7nqqwmmk3s8qc7fw2h
