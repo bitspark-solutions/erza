@@ -69,6 +69,19 @@ HTTPS to OpenRouter OK (200); `age` is in apt (not needed at runtime),
 Staging copies removed from the VPS home dir. Details:
 `docs/infrastructure.md`. Remaining §6 items: scheduler test job (5) and
 service-restart check (7) — optional confirmations, no blockers.
+
+**Auto-deployment (2026-12-15):** every push to `main` now deploys
+automatically — CI (fmt/clippy/test/build) → deploy job uploads the
+release binary via SSH using a dedicated deploy key (repo secret
+`VPS_SSH_KEY`, public half in the VPS `ubuntu` user's `authorized_keys`;
+host key pinned via repo variable `VPS_KNOWN_HOSTS`) →
+`scripts/deploy-vps.sh` on the VPS verifies SHA256 + ELF, backs up the
+current binary to `/usr/local/bin/erza.prev`, installs, restarts, and
+health-checks `/health` — rolling back automatically on failure.
+Config/secrets/data under `/var/lib/erza` are never touched by deploys.
+PRs never deploy; manual runs via *workflow_dispatch* on the CI workflow.
+Rotating the deploy key: generate a new keypair, replace the secret +
+the `authorized_keys` line, done.
 **Secrets backend decision (owner,
 2026-12-15):** Keystone evaluated — it is M2-live on this same VPS
 (SOPS + OpenBao Transit, scoped tokens proven) and would work — but Erza

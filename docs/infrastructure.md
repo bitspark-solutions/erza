@@ -76,6 +76,14 @@ Single-purpose clean SSH sessions (key auth, `BatchMode`), Sana untouched:
   `tool_calls_made=7, turns_used=8, total_tokens=10433` — works, but more
   tool-happy than gpt-4o-mini (1 call / 2 turns locally). Local profile
   and repo default remain `gpt-4o-mini`.
+- **Auto-deployment (2026-12-15):** push to `main` → GitHub Actions CI
+  gates (fmt/clippy/test/build) → deploy job SSHs the release binary to
+  `~/erza-deploy-incoming/` with a dedicated key (secret `VPS_SSH_KEY`;
+  host key pinned via variable `VPS_KNOWN_HOSTS`) →
+  `scripts/deploy-vps.sh` verifies SHA256+ELF, backs up
+  `/usr/local/bin/erza.prev`, installs, restarts `erza.service`,
+  health-checks `/health`, rolls back on failure. `/var/lib/erza`
+  (config/secrets/DB) untouched by deploys.
 - **Secrets backend:** standalone SOPS+age per ADR-0008 (decision
   2026-12-15). Keystone (M2-live on this host) migration deferred to its
   M3 service identities; Erza startup must not depend on OpenBao unseal
