@@ -30,7 +30,7 @@ event transport, workflow engine, project graph) revisited at Phases 6/9/10.
 
 ## Remaining work = resource activation only (no code changes)
 
-Full owner checklist: **`docs/setup-needed.md`** (provider key, VPS access +
+Full owner checklist: **`docs/production-checklist.md`** (provider key, VPS access +
 inspection, Sana/ClickUp/GitHub endpoints and tokens, decisions, verification
 sequence).
 

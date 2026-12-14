@@ -1,4 +1,4 @@
-# Setup needed — resource activation checklist
+# Production checklist — resource activation
 
 Everything in this document is **configuration/resources only**. The Erza
 codebase is development-complete (Phases 0–11, see `docs/roadmap.md`); each
