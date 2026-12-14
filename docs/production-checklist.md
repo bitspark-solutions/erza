@@ -56,12 +56,20 @@ session (key auth, `BatchMode`, no sudo/changes): Ubuntu 25.04, `x86_64`,
 port 4319 free, no Rust toolchain (build binary locally), Sana =
 `hermes-gateway.service` (must not be modified). Full facts in
 `docs/infrastructure.md`. **Deployment approved by owner (2026-12-15)** —
-in progress: Linux release binary built locally via Docker
-(`rust:1-bookworm`, ELF verified, SHA256 `2A6811CD…256B0`); passwordless
-sudo confirmed; outbound HTTPS to OpenRouter OK (200); `age` is in apt,
-`sops` is not (install official release binary during deployment).
-Secrets provisioning (age key + `secrets.enc.env`) is the remaining local
-step before the install session. **Secrets backend decision (owner,
+Linux release binary built locally via Docker (`rust:1-bookworm`, ELF
+verified, SHA256 `2A6811CD…256B0`); passwordless sudo confirmed; outbound
+HTTPS to OpenRouter OK (200); `age` is in apt (not needed at runtime),
+`sops` is not (official release binary installed, checksum-verified).
+**Deployment ✅ DONE (2026-12-15, owner-approved)** — Linux release binary
+(Docker-built, SHA256 verified on-host), checksum-verified sops 3.13.3,
+`erza` user + `/var/lib/erza`, secrets at `0600`, profile init with
+`deny` policy, service enabled/active; `doctor` all-pass via launcher;
+`/health` ok; authenticated live `/run` succeeded with usage recorded
+(639 tokens, session `c7d237ed-…`); unauth → 401; loopback-only bind.
+Staging copies removed from the VPS home dir. Details:
+`docs/infrastructure.md`. Remaining §6 items: scheduler test job (5) and
+service-restart check (7) — optional confirmations, no blockers.
+**Secrets backend decision (owner,
 2026-12-15):** Keystone evaluated — it is M2-live on this same VPS
 (SOPS + OpenBao Transit, scoped tokens proven) and would work — but Erza
 uses the standalone age flow now (ADR-0008) so her startup never depends
@@ -141,13 +149,16 @@ Loss of both = re-create provider keys; no other state depends on them.
 
 ## 6. Activation verification sequence (after items above)
 
-1. `erza doctor` — credentials PASS locally and on VPS (`*_present=true`)
-2. Live streaming prompt + tool-call prompt (local, then VPS)
-3. `erza usage` — tokens recorded against the real provider/model
-4. Daemon: `/health`, authenticated `/run`, `/sessions`; oversized prompt → 413
-5. Scheduler: add a 1-minute test job, confirm `scheduled:<name>` session runs
-6. Phase 10: `collab plan` dry-run → live dispatch → receiver confirms receipt
-7. Restart VPS service; confirm graceful shutdown/startup in journal
+1. ✅ `erza doctor` — credentials PASS locally and on VPS (via launcher)
+2. ✅ Live prompts local (identity + tool call, 2026-12-15); live `/run` on VPS
+   (streaming/tool prompt on VPS optional follow-up)
+3. ✅ `erza usage` — VPS first run recorded 639 tokens (post-fix); local
+   re-verification with one fresh prompt still recommended
+4. ✅ Daemon: `/health` ok, authenticated `/run` 200, unauth `/sessions` 401
+   (oversized-prompt 413 is unit-tested; live probe optional)
+5. ⏳ Scheduler: add a 1-minute test job, confirm `scheduled:<name>` session runs
+6. ⏳ Phase 10: `collab plan` dry-run → live dispatch → receiver confirms receipt
+7. ⏳ Restart VPS service; confirm graceful shutdown/startup in journal
 
 ## Suggested order
 

@@ -39,8 +39,39 @@ Non-interference constraints (unchanged, now evidence-based):
   cannot collide with Sana's listeners or reverse proxies. Port 4319 is
   confirmed free.
 - Deployment beyond inspection (creating the `erza` user, installing the
-  binary/`sops`/`age`/systemd unit, provisioning secrets) needs the
-  owner's explicit go-ahead for sudo steps — not yet given.
+  binary/`sops`/systemd unit, provisioning secrets) needs the owner's
+  explicit go-ahead for sudo steps.
+
+### Deployment completed (2026-12-15, owner-approved)
+
+Single-purpose clean SSH sessions (key auth, `BatchMode`), Sana untouched:
+
+- **Binary:** release built locally in Docker (`rust:1-bookworm`), ELF
+  x86-64, SHA256 `2A6811CD…256B0`, installed `/usr/local/bin/erza` (0755),
+  hash re-verified on the VPS after transfer.
+- **sops:** 3.13.3 official release binary at `/usr/local/bin/sops`
+  (GitHub asset SHA256 `e5bec334…fef6b` verified on-host; matches
+  Keystone's pinned digest). `age` package not installed — apt archives
+  returned 503 via the host proxy, and no external `age` binary is needed:
+  sops decrypts age data internally using the key file.
+- **Service:** user `erza` (system), `/var/lib/erza` (0755 `erza:erza`),
+  `secrets.enc.env` + `erza-age-key.txt` at `0600 erza:erza` (staging
+  copies in `~/erza-deploy` shredded/removed after install),
+  `/usr/local/bin/erza-run.sh` + `/etc/systemd/system/erza.service`
+  installed; profile created with `erza init` as `erza` (defaults:
+  `allow_write_tools=false, approval_mode=deny` — owner decision).
+- **Verified live:** `erza doctor` via the launcher all-pass (credentials
+  set via decrypted env); service `enabled` + `active`;
+  `GET /health` → `status:ok, auth:true, sessions:0` then after one
+  authenticated `POST /run` → Erza greeting from the built-in identity,
+  `sessions:1`, **`total_tokens:639`** (618 prompt / 21 completion —
+  streamed usage accounting confirmed against the real provider);
+  unauthenticated `/sessions` → 401; bound `127.0.0.1:4319` only;
+  journal shows clean startup.
+- **Secrets backend:** standalone SOPS+age per ADR-0008 (decision
+  2026-12-15). Keystone (M2-live on this host) migration deferred to its
+  M3 service identities; Erza startup must not depend on OpenBao unseal
+  state after reboot.
 
 Before deploying to the VPS, re-run these read-only checks and record
 changes here:
