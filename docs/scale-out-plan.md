@@ -1,0 +1,261 @@
+# Erza scale-out plan — Kubernetes + Tilt + Temporal (+ Kafka, Qdrant, Mem0, Graphify)
+
+Status: **Proposed (owner direction, 2026-12-15).** Not yet implemented.
+This plan supersedes the "defer until trigger" posture of ADR-0006 in one
+respect: the owner has now explicitly directed adoption of Temporal,
+Kafka, Qdrant, Mem0, and Graphify as part of scaling Erza out. Adoption
+remains **phased and gated** (each phase has exit criteria) because the
+current VPS (4 cores / 7.6 GiB, co-hosting Sana, Keystone, and the
+mediconyx stack) cannot run the full target stack at once.
+
+## 1. Goal and non-goals
+
+**Goal:** Erza evolves from one binary + SQLite on one VPS into a
+multi-replica, workflow-driven agent platform: Kubernetes-orchestrated
+services, Tilt-driven local development identical to production,
+Temporal managing long-running chats and coordinator tasks durably, and
+an event/memory/graph intelligence layer (Kafka, Qdrant, Mem0, Graphify)
+making her useful across several sectors/projects — not just one chat.
+
+**Non-goals:** rewriting Erza's Rust core; a big-bang cutover (the current
+systemd deployment on the VPS stays live and deployable until each
+cutover gate passes); modifying Sana (integration stays API-only,
+separate identity/secrets/lifecycle, per the standing constraint).
+
+## 2. Current state (2026-12-15 baseline)
+
+- Single Rust binary (`erza`), SQLite storage (sessions, messages, FTS
+  memory, outbox events, interval schedules), loopback-only daemon
+  (`127.0.0.1:4319`, `x-erza-token` auth), argv-only tools with `deny`
+  approvals in daemon mode.
+- Deployed on the VPS as `erza.service` next to Sana; GitHub Actions
+  auto-deploys on push to `main` (health-checked, rollback on failure).
+- Secrets: SOPS + age (`scripts/erza-run.sh` decrypts at startup).
+- Collaboration: Phase 10 outbox + dry-run planners complete; live Sana
+  endpoint/contract still pending.
+- Local assets that de-risk this plan: `temporal-pipeline` (Go + NestJS
+  workers, signals, Docker Compose Temporal — proven patterns),
+  `mem0-local-server` (self-hosted Mem0), `graphify-local-server`
+  (Graphify already indexed Keystone: 435 nodes / 769 edges).
+
+## 3. Target architecture
+
+```text
+                    ┌──────────────── Kubernetes (k3s prod / kind dev) ────────────────┐
+  CLI / future UI ─▶│  Ingress (private/Tailscale only)                                 │
+                    │        │                                                          │
+                    │   erza-api (daemon, ≥2 replicas after P12.3)                      │
+                    │        │  starts/queries                                           │
+                    │   Temporal (server, namespace: erza)                              │
+                    │     ├─ ChatWorkflow        (1 per conversation)                    │
+                    │     ├─ TaskWorkflow        (1 per coordinator task / handoff)      │
+                    │     └─ Schedules           (heartbeat, nightly review, …)          │
+                    │   Workers (bridge, Go — see §6) ──activities──▶ erza-api / Sana    │
+                    │        │                                                          │
+                    │   PostgreSQL (app state; Temporal persistence in separate DB)     │
+                    │   Kafka (KRaft single-node dev) ◀── outbox relay ── erza-api      │
+                    │     └─▶ consumers: memory extractor (Mem0), Graphify indexer      │
+                    │   Qdrant (vectors: memories, skills, code, graph nodes)           │
+                    │   Mem0 service (extraction behind MemoryProvider seam)            │
+                    │   Graphify worker (repo graphs → store → Erza graph tools)        │
+                    │   Secrets: SOPS now → Keystone ExternalSecrets at M3              │
+                    └──────────────────────────────────────────────────────────────────┘
+                              Sana (external, untouched) ◀── TaskWorkflow activities
+```
+
+## 4. Kubernetes rollout
+
+- **Distribution:** `k3s` on the VPS (lightweight, single binary) for
+  production; `kind` locally. Full upstream Kubernetes only when/if
+  Erza moves to a dedicated/managed cluster.
+- **Manifests:** Kustomize (`deploy/k8s/base` + `overlays/dev|prod`) —
+  the footprint (a handful of workloads) doesn't justify Helm for Erza
+  itself. Temporal installs via its official Helm chart (server) once
+  P12.5 lands; before that, compose.
+- **Workloads:** `erza-api` Deployment (probes wired to `/health`,
+  resource requests/limits sized for the shared VPS, PodDisruptionBudget,
+  Recreate strategy while SQLite-backed → RollingUpdate after P12.3),
+  worker Deployment(s) for Temporal bridge workers, stateful services
+  (Postgres, Kafka, Qdrant) via charts/operators with PVCs + backup jobs.
+- **Image:** multi-stage Dockerfile (`rust:1-bookworm` builder → slim
+  runtime, non-root uid 10001 — same pattern Keystone uses). CI builds
+  and pushes `ghcr.io/bitspark-solutions/erza:<git-sha>` on `main`;
+  tag-pinned deploys, never `:latest` in prod overlays.
+- **Secrets:** SOPS-encrypted Kubernetes secrets committed in-repo
+  (same ADR-0008 flow) as the interim; target state is Keystone/OpenBao
+  via External Secrets Operator once Keystone M3 ships service identities.
+- **Ingress:** private only (Tailscale/LAN/VPS-local). Erza's API stays
+  authenticated loopback-equivalent — no public exposure without an
+  explicit TLS/auth decision (same posture as Keystone's Caddy today).
+
+## 5. Tilt local development
+
+`Tiltfile` at repo root makes local == production topology:
+
+- `tilt up` → ensures a local `kind` cluster, builds the Erza image
+  (Docker build from the same Dockerfile CI uses), applies the
+  `overlays/dev` kustomize, streams all pod logs in Tilt's UI, and
+  port-forwards `erza-api:4319`, Temporal UI, and (as phases land)
+  Kafka/Qdrant UIs.
+- `live_update` for scripts/config; Rust changes trigger image rebuild
+  (acceptable: builder layer caching keeps rebuilds incremental).
+- Before kind parity, a `docker-compose.dev.yml` brings up just
+  Temporal + Postgres + Qdrant + Kafka for backend spikes.
+
+## 6. Temporal design — chats and tasks
+
+### 6.1 Server and SDK decision (spike first, P12.4 gate)
+
+- **Option A (native):** Rust Temporal SDK worker inside the Erza
+  binary. Cleanest long-term, but SDK maturity/churn must be proven by
+  a spike (deterministic replay, versioning, activity heartbeats).
+- **Option B (bridge, recommended start):** a small **Go worker**
+  (patterns proven in the local `temporal-pipeline` project: signals,
+  task queues, worker in Docker) owns workflow orchestration;
+  activities call Erza's existing daemon API (`POST /run` already takes
+  `session_id`) and external systems (Sana). Erza's Rust core stays the
+  agent/tool executor. Costs one extra small service; buys the mature
+  Go SDK today.
+- Decision recorded after the spike compares both on a ChatWorkflow
+  prototype (signal → activity → query). Either way, workflow
+  definitions must obey Temporal determinism rules (no clock/IO/network
+  in workflow code; everything side-effecting is an activity).
+
+### 6.2 ChatWorkflow (managing chats)
+
+One workflow per conversation: `workflowId = chat-{session_id}`.
+
+- **Signals:** `UserMessage{prompt, turn_seq}` (idempotency key),
+  `ApproveTool{call_id, approved}` (future daemon approvals),
+  `Cancel`.
+- **Loop:** wait for signal → activity `RunTurn(session_id, prompt,
+  turn_seq)` (idempotent: retries must not double-append messages) with
+  heartbeat + generous timeout for long LLM/tool runs → reply recorded
+  in app DB → wait again. `continue-as-new` after N turns to bound
+  history replay (context is reloaded from Postgres by the activity).
+- **Queries:** `Status`, `LastResult` — the API/UI asks Temporal
+  instead of polling processes; worker restarts mid-turn recover
+  deterministically (activity retry), which today's in-process loop
+  cannot survive.
+- Erza's agent loop itself is unchanged for Milestone 1 of this plan:
+  the activity *is* the existing `run_turn`, called remotely.
+
+### 6.3 TaskWorkflow (managing coordinator tasks)
+
+One workflow per delegated task: `plan → handoff → monitor → verify →
+complete/escalate` as a durable saga.
+
+- Activities: `PlanTask` (Erza LLM), `HandoffToSana` (POST her endpoint;
+  bounded retries), `PollSanaStatus` / signal `SanaProgress` on
+  webhook-or-poll, `VerifyEvidence` (Erza tools: tests/CI inspection),
+  `Escalate` (compensation: notify, re-plan, or block with reason).
+- **Timers** enforce deadlines ("no Sana progress in 24h → nudge/escalate").
+- This replaces the hand-rolled outbox state machine for long-running
+  handoffs while the outbox remains the event source of truth (§7).
+
+### 6.4 Schedules
+
+Phase 11 interval jobs migrate to **Temporal Schedules** (cron or
+interval) starting nightly-review/heartbeat workflows — surviving worker
+restarts and observable in Temporal UI, instead of the daemon tick.
+
+## 7. Kafka (event backbone)
+
+- Single-node KRaft broker in-cluster (dev: compose). Topics carry the
+  existing versioned envelope: `erza.events.v1` keyed by
+  session/task id (`run.completed`, `session.created`, `memory.added`,
+  task lifecycle events).
+- **Outbox-first:** Erza writes events to the DB outbox (Phase 10,
+  already built); a relay publishes to Kafka — no dual-write loss when
+  the broker is down.
+- Consumers: Mem0 extraction trigger (§9), Graphify indexer (§10),
+  future analytics/audit. Kafka is adopted here because multiple
+  independent consumers now exist — the ADR-0006 trigger.
+
+## 8. Qdrant (vector search)
+
+- Collections: `erza_memories`, `erza_skills`, `erza_code` (later graph
+  nodes). Embeddings computed at write time (provider decision in spike:
+  hosted embeddings vs local model — cost/latency/privacy gate).
+- Retrieval becomes **hybrid behind the existing memory seam**: FTS
+  keyword candidates + vector candidates merged/reranked in
+  `ContextBuilder`; top-k only, never whole-store (existing principle).
+
+## 9. Mem0 (managed memory extraction)
+
+- Self-hosted Mem0 service (the local `mem0-local-server` project is the
+  starting point) behind the `MemoryProvider` trait from ADR-0006.
+- Triggered asynchronously by Kafka `run.completed` events: extract
+  durable memories from finished turns, store via Mem0 (+ Qdrant vectors,
+  Postgres metadata), with Erza's SQLite memory as fallback.
+- Gate: extraction quality + cost measured on real sessions before it
+  feeds production context; dedup/forget policies reviewed by owner.
+
+## 10. Graphify (repository knowledge graphs)
+
+- A worker (Temporal activity / Kafka-triggered) runs Graphify against
+  watched repos on push/interval: scan → graph (nodes/edges: files,
+  symbols, calls, imports, task deps).
+- Graphs stored as artifacts + queryable store (Postgres tables first,
+  per ADR-0006's graph-in-SQLite lesson; dedicated graph DB only if
+  query patterns demand it). Erza gains `read_graph`-style tools so
+  planning/handoffs cite real repo structure (the pattern that already
+  indexed Keystone at 435 nodes / 769 edges).
+- This is what makes Erza useful across sectors: every onboarded repo
+  becomes queryable context, not just greppable text.
+
+## 11. Phased roadmap (each phase gated; nothing big-bang)
+
+| Phase | Scope | Exit criteria |
+|---|---|---|
+| P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary |
+| P12.1 | Tilt + kind local dev loop | `tilt up` → full dev stack, logs/port-forwards work |
+| P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
+| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 2 replicas, rolling deploys, data survives pod death |
+| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ChatWorkflow prototype: signal→run→query, survives worker restart |
+| P12.5 | Temporal on k8s; ChatWorkflow production (shadow → cutover); schedules → Temporal Schedules | Chats durable across deploys/restarts; UI-visible runs |
+| P12.6 | TaskWorkflow + live Sana handoff (needs Phase 10 endpoint) | One real handoff completes durably end-to-end |
+| P12.7 | Kafka relay + consumers; Qdrant hybrid memory; Mem0 extraction (gated per tech) | Vector recall beats keyword-only on measured queries |
+| P12.8 | Graphify worker + graph tools | Erza cites repo graph in a real plan |
+| P12.9 | Scale-out hardening: HPA, observability (Prometheus/Grafana/Loki), backup drills, Keystone ExternalSecrets | Replicas scale/load-tested; restore drill passed |
+
+## 12. Resource reality check (VPS)
+
+The VPS (4 cores, 7.6 GiB RAM, 25G free disk) already co-hosts Sana,
+Keystone (~1.1G), and mediconyx. k3s + Temporal + Postgres + Kafka +
+Qdrant + Mem0 + Graphify **will not comfortably fit alongside them**.
+Therefore: development and spikes run on local kind/compose; the VPS
+carries only the lightweight early phases (P12.2 staging). Production
+cutover of the full stack (P12.5+) requires a bigger/dedicated node or
+managed Kubernetes — a capacity decision for the owner before that gate,
+measured with `free -m`/load at each phase.
+
+## 13. Risks and open decisions
+
+- **Temporal Rust SDK maturity** — spike decides (Option A vs B, §6.1).
+- **Storage migration effort** — `Storage` is rusqlite-direct today;
+  P12.3 needs a backend trait + Postgres implementation and a data
+  migration path (sessions/messages/memory/outbox/schedules).
+- **Workspace sharing** — tool file access assumes one writer; multi-
+  replica chat needs per-session workspaces or task-affinity routing
+  via Temporal workflow ownership (chat workflow = session owner).
+- **Secrets at scale** — SOPS-in-git interim; Keystone M3 + External
+  Secrets is the target (also solves per-environment tokens for
+  workers that must not hold the age private key).
+- **Model economics** — free-tier models have request caps and chattier
+  tool behavior (observed 2026-12-15); scaled-out Erza likely needs a
+  paid model budget per activity/task class.
+- **Sana contract** — TaskWorkflow design assumes her real endpoint/
+  progress API (Phase 10 prerequisite); the planner/activity seam
+  absorbs either shape.
+
+## 14. Immediate next actions (separate changes, in order)
+
+1. **P12.0 spike:** Dockerfile + CI image publish (no behavior change;
+   systemd deploy remains primary).
+2. **P12.1:** `Tiltfile` + kind dev overlay for `erza-api` alone.
+3. **P12.4 spike:** Temporal compose stack + ChatWorkflow prototype
+   (Go bridge first, per existing `temporal-pipeline` patterns);
+   record SDK decision as ADR-0009.
+4. Revisit this plan at each phase gate; ADR-0006's deferred technologies
+   are adopted only as their phase exits are met.

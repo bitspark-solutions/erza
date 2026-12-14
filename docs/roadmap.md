@@ -21,6 +21,7 @@ spec §11.
 | 9 — Daemon & service | Long-running mode, health, local API, systemd | ✅ Done + **deployed on VPS (2026-12-15)**: loopback API + token auth + graceful shutdown + hardening (413/429, access-log, limits in `/health`); `erza.service` enabled/active on `127.0.0.1:4319` alongside Sana, live `/run` verified (see `docs/infrastructure.md`) |
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | 🔶 Development complete, local-first: SQLite outbox events (`session.created`/`memory.added`/`run.completed`), `erza events dispatch` (JSONL file / HTTPS POST, bounded retries), `erza-core::collab` planners + `erza collab plan` dry-runs (`docs/architecture/collaboration.md`). Live activation parked on endpoints/credentials/VPS access — config-only, no code change |
 | 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | 🔶 Scheduler done (`erza schedule` interval jobs run by daemon tick, e2e-proven; `docs/architecture/scheduler.md`). MCP/plugins/subagents/browser remain trigger-based seams per ADR-0006 — no external servers exist to develop/test them against yet |
+| 12 — Scale-out (planned) | Kubernetes + Tilt orchestration; Temporal workflows for chats/tasks; Kafka, Qdrant, Mem0, Graphify intelligence layer | 📋 Plan: `docs/scale-out-plan.md` (owner-directed 2026-12-15; phased P12.0–P12.9 with exit gates; updates ADR-0006 deferrals) |
 
 ## Technology evaluation
 
@@ -52,3 +53,6 @@ sequence).
 4. Trigger-based Phase 11 expansions (MCP client, plugins, subagents,
    browser, cron) — build when a concrete external need/server appears
    (ADR-0006).
+5. Scale-out (Phase 12) — Kubernetes + Tilt + Temporal (chat/task
+   workflows), then Kafka/Qdrant/Mem0/Graphify: see
+   `docs/scale-out-plan.md`; starts with the P12.0 containerize spike.
