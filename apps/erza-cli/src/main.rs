@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use erza_agent::{discover_skills, AgentLoop, ContextBuilder};
+use erza_agent::{discover_skills, erza_system_instructions, AgentLoop, ContextBuilder};
 use erza_core::{Config, StreamEvent};
 use erza_storage::Storage;
 use erza_tools::{default_registry, ToolContext};
@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
-
-const SOUL_TEMPLATE: &str = include_str!("../../../profiles/erza/SOUL.md");
 
 #[derive(Parser)]
 #[command(
@@ -30,7 +28,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a fresh Erza profile (config, SOUL.md, workspace, skills) in the data dir.
+    /// Create a fresh Erza profile (config, workspace, skills) in the data dir.
     Init {
         /// Data directory to initialise (default: platform data dir).
         #[arg(long)]
@@ -260,24 +258,9 @@ fn build_agent(cfg: &Config, storage: Arc<Storage>, no_stream: bool) -> Result<A
         .with_context(|| format!("creating workspace {}", cfg.runtime.workspace.display()))?;
     let provider = erza_llm::build_provider(cfg).map_err(|e| anyhow!(e))?;
     let registry = Arc::new(default_registry());
-    // System instructions: base + SOUL identity (stable section).
-    let mut system = String::from(
-        "You are Erza, running on the Erza Runtime (a Rust-native agent framework). Follow the identity and rules below.\n",
-    );
-    let soul_path = cfg.soul_path();
-    match std::fs::read_to_string(&soul_path) {
-        Ok(soul) => {
-            system.push_str("\n# Identity\n");
-            system.push_str(&soul);
-        }
-        Err(e) => {
-            tracing::warn!(
-                "SOUL.md not found at {} ({e}); using minimal identity",
-                soul_path.display()
-            );
-            system.push_str("\n# Identity\nYou are Erza, AI Engineering Coordinator.\n");
-        }
-    }
+    // System instructions: Erza's identity is compiled into the core system
+    // prompt (erza-agent) — no external identity file is read.
+    let system = erza_system_instructions();
     let skills = discover_skills(&cfg.skills_dir());
     let skills_index: Vec<String> = skills
         .iter()
@@ -409,14 +392,6 @@ fn cmd_init(data_dir: Option<PathBuf>) -> Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&cfg.runtime.workspace)?;
     std::fs::create_dir_all(cfg.skills_dir().join("engineering-coordination"))?;
-    // SOUL.md
-    let soul_path = cfg.soul_path();
-    if let Some(parent) = soul_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if !soul_path.exists() {
-        std::fs::write(&soul_path, SOUL_TEMPLATE)?;
-    }
     // Example skill
     let skill_path = cfg.skills_dir().join("engineering-coordination/SKILL.md");
     if !skill_path.exists() {
@@ -435,7 +410,6 @@ fn cmd_init(data_dir: Option<PathBuf>) -> Result<()> {
     println!("Erza profile initialised.");
     println!("  data dir : {}", data_dir.display());
     println!("  config   : {}", cfg_path.display());
-    println!("  identity : {}", soul_path.display());
     println!("  workspace: {}", cfg.runtime.workspace.display());
     println!("  database : {}", cfg.database_path().display());
     println!(
@@ -512,12 +486,11 @@ async fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
         ),
         &mut failures,
     );
-    // SOUL
-    let soul = cfg.soul_path();
+    // Identity: compiled into the core system prompt — verify it is intact.
     check(
-        soul.is_file(),
+        erza_system_instructions().contains("AI Engineering Coordinator"),
         "identity",
-        &format!("SOUL.md at {}", soul.display()),
+        "built into the core system prompt (no external identity file)",
         &mut failures,
     );
     // Tools

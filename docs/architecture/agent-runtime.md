@@ -24,7 +24,9 @@ independent of the CLI: the CLI only forwards stdin/stdout and streaming events.
 
 Layered, stable-first ordering for provider prompt caching:
 
-1. System instructions + SOUL.md identity + tool guidance + skill **index**
+1. System instructions incl. the built-in Erza identity (compiled into
+   `erza_agent::prompt::erza_system_instructions` — no external identity
+   file) + tool guidance + skill **index**
    (names/descriptions only) — one stable system message.
 2. Relevant memory hits — separate system message, only when non-empty.
 3. Conversation history selected newest-first within `context_token_budget`

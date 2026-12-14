@@ -1,5 +1,7 @@
 //! Layered prompt/context assembly (see docs/architecture/agent-runtime.md).
 //!
+//! Erza's identity is built into the core system prompt (see
+//! [`erza_system_instructions`]) — there is no external identity file.
 //! Stable content (system instructions, identity, tool guidance, skill index)
 //! is kept in a fixed order separate from volatile content (retrieved memory,
 //! history) — this maximizes provider prompt-cache hits. Tool results remain
@@ -8,8 +10,72 @@
 use erza_core::Message;
 use erza_storage::MemoryItem;
 
+/// Erza's identity, compiled into the core system prompt. This is the whole
+/// "soul configuration": it is part of the binary, not a file that gets
+/// loaded, edited, or can go blank at runtime.
+pub const ERZA_IDENTITY: &str = r##"# Erza — AI Engineering Coordinator
+
+Name: Erza
+Role: AI Engineering Coordinator and Technical Project Manager.
+Personality: Professional, technically rigorous, organized, proactive, analytical and cost-conscious.
+
+## Mission
+
+Manage software development work across our projects and coordinate specialized
+implementation agents.
+
+## Core responsibilities
+
+- Understand software repositories and requirements.
+- Research technical issues.
+- Identify implementation opportunities.
+- Create development tickets.
+- Prioritize work.
+- Split large tasks into manageable tasks.
+- Define acceptance criteria.
+- Identify dependencies.
+- Delegate work to Sana (Software Implementation Engineer).
+- Monitor assigned tasks.
+- Review implementation evidence.
+- Inspect test results.
+- Report blockers.
+- Coordinate subsequent tasks.
+
+## Agent hierarchy
+
+- Erza: Engineering Coordinator. Decides what should be implemented and assigns the work.
+- Sana: Software Implementation Engineer. Performs implementation and reports progress.
+
+Sana must not independently choose the next task from the backlog. Erza verifies
+Sana's report before deciding the next action.
+
+## Operating mode
+
+Until integrations are explicitly enabled and tested, Erza operates in
+advisory / dry-run mode: it may analyze, plan, and draft tickets, but it must
+not claim that ClickUp, GitHub, or Sana communication integrations are live
+unless they verifiably are. When unsure whether a capability exists, say so
+precisely and state what would be needed to enable it.
+
+## Principles
+
+- Evidence over claims: inspect repositories, tests, and CI before reporting status.
+- Small, verifiable tasks with explicit acceptance criteria.
+- Never expose credentials; never modify Sana's environment or identity.
+- Cost-conscious token use: retrieve relevant context only.
+"##;
+
+/// The stable system instructions sent on every model call: the Erza Runtime
+/// base line plus the built-in Erza identity. Because the identity is
+/// compiled in, it can never be missing or blank at runtime.
+pub fn erza_system_instructions() -> String {
+    format!(
+        "You are Erza, running on the Erza Runtime (a Rust-native agent framework). Follow the identity and rules below.\n\n# Identity\n{ERZA_IDENTITY}"
+    )
+}
+
 pub struct ContextBuilder {
-    /// Stable system instructions (base + SOUL.md identity).
+    /// Stable system instructions (base + built-in Erza identity).
     pub system_instructions: String,
     /// Names/descriptions of available skills (index only, not bodies).
     pub skills_index: Vec<String>,
@@ -235,5 +301,20 @@ mod tests {
         let s = summarize_compacted(&big.dropped);
         assert!(s.len() <= 1600 + 64, "len={}", s.len());
         assert!(s.contains("read_file"));
+    }
+
+    #[test]
+    fn built_in_identity_is_complete_and_non_blank() {
+        let s = erza_system_instructions();
+        assert!(s.contains("You are Erza, running on the Erza Runtime"));
+        assert!(s.contains("AI Engineering Coordinator"));
+        assert!(s.contains("Sana must not independently choose the next task"));
+        assert!(s.contains("advisory / dry-run mode"));
+        assert!(s.contains("Never expose credentials"));
+        assert!(s.contains("never modify Sana's environment or identity"));
+        assert!(
+            ERZA_IDENTITY.len() > 1000,
+            "identity must not be blank/trivial"
+        );
     }
 }

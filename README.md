@@ -15,7 +15,7 @@ SQLite persistence → restart → session resume. See `docs/roadmap.md`.
 ```bash
 cargo build --release
 
-# Create a profile (config, SOUL.md identity, workspace, skills, database)
+# Create a profile (config, workspace, skills, database)
 ./target/release/erza init
 # Linux/macOS: data dir defaults to ~/.local/share/erza ; override with --data-dir
 
@@ -76,9 +76,9 @@ crates/erza-core/      messages, events, config, errors, secret redaction
 crates/erza-llm/       LlmProvider trait, OpenAI-compatible adapter (+SSE), mocks
 crates/erza-tools/     tool registry/dispatch/permissions, workspace file tools
 crates/erza-storage/   SQLite: profiles, sessions, messages, usage, memory (FTS5)
-crates/erza-agent/     execution loop, layered prompt builder, skills discovery
+crates/erza-agent/     execution loop, layered prompt builder (Erza identity
+                       compiled into the core system prompt), skills discovery
 apps/erza-cli/         the `erza` binary
-profiles/erza/SOUL.md  Erza's identity (copied into the profile by `erza init`)
 docs/                  architecture, ADRs, Hermes study, infrastructure, roadmap
 scripts/erza.service   systemd template (Phase 9 daemon deployment)
 ```

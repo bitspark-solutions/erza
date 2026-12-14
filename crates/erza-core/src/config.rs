@@ -8,13 +8,11 @@ pub struct AgentConfig {
     pub name: String,
     /// Stable profile id; used to namespace sessions/memory in storage.
     pub profile_id: String,
-    /// Path to SOUL.md identity file (relative paths resolve against the config dir).
-    #[serde(default = "default_soul")]
-    pub soul_path: String,
-}
-
-fn default_soul() -> String {
-    "profiles/erza/SOUL.md".to_string()
+    // Note: there is deliberately no identity/soul path here. Erza's
+    // identity is compiled into the core system prompt
+    // (`erza_agent::prompt::erza_system_instructions`), never loaded from
+    // an external file. Older configs containing a `soul_path` key still
+    // load: serde ignores the unknown field.
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +236,6 @@ impl Config {
             agent: AgentConfig {
                 name: "Erza".to_string(),
                 profile_id: "erza".to_string(),
-                soul_path: default_soul(),
             },
             provider: ProviderConfig {
                 name: "openai-compatible".to_string(),
@@ -391,15 +388,6 @@ impl Config {
             ));
         }
         Ok(())
-    }
-
-    pub fn soul_path(&self) -> PathBuf {
-        let p = PathBuf::from(&self.agent.soul_path);
-        if p.is_absolute() {
-            p
-        } else {
-            self.config_dir.join(p)
-        }
     }
 
     pub fn database_path(&self) -> PathBuf {

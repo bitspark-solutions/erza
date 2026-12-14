@@ -8,5 +8,5 @@ pub mod skills;
 
 pub use error::{AgentError, Result};
 pub use loop_engine::{AgentLoop, TurnOutcome};
-pub use prompt::ContextBuilder;
+pub use prompt::{erza_system_instructions, ContextBuilder};
 pub use skills::{discover_skills, SkillMeta};

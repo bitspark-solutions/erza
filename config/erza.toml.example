@@ -6,7 +6,7 @@
 [agent]
 name = "Erza"
 profile_id = "erza"
-soul_path = "profiles/erza/SOUL.md"
+# Erza's identity is built into the core system prompt — no identity file.
 
 [provider]
 name = "openai-compatible"          # or "mock" for offline demos/tests

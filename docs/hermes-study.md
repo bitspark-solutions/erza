@@ -44,12 +44,13 @@ reimplementation inspired by its architecture; no upstream code is copied.
 | Plugins | `plugins/` (302 files), `plugin-catalog/` | Deferred; trait seams exist (provider/tool/memory) |
 | CLI | `hermes_cli/` (992 files), `cli.py`, TUI (`ui-tui/`, `tui_gateway/`) | Implemented (subset): init/doctor/config/run/chat/session/memory/tools/skills |
 | Logging/diagnostics | `hermes_logging.py`, `hermes_cli/doctor.py`, startup watchdog | Partial: `tracing` + `erza doctor` |
-| Identity | repo-root `SOUL.md` | Implemented: per-profile `SOUL.md` (Erza identity, spec §9) |
+| Identity | repo-root `SOUL.md` | Implemented: Erza identity compiled into the core system prompt (`erza_agent::prompt`) — the identity content without a separate soul file (owner decision, 2026-12-15) |
 
 ## What Erza deliberately does not copy
 
 Hermes' scale (31k files, gateway + desktop + TUI + evals) is far beyond the
 Milestone-1 need. Erza takes the proven seams — provider profiles, turn loop
-with tool rounds, layered prompts, pluggable memory, SKILL.md skills, SOUL.md
-identity — and leaves channels, desktop UI, evals, and multi-transport sprawl
+with tool rounds, layered prompts, pluggable memory, SKILL.md skills, and
+identity-in-prompt (Hermes' SOUL.md pattern, folded into Erza's core prompt)
+— and leaves channels, desktop UI, evals, and multi-transport sprawl
 to later phases driven by real requirements.
