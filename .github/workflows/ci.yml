@@ -36,6 +36,54 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Container image (Phase 12 P12.0): build the image, smoke-test that
+  # the daemon runs from it (loopback bind preserved, token auth
+  # enforced), and push to GHCR on main only, tag-pinned to the commit
+  # sha (never :latest). See docs/scale-out-plan.md §4.
+  image:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        run: docker build -t erza:ci -f Dockerfile .
+      - name: Smoke test (image runs the daemon; loopback bind preserved)
+        run: |
+          docker run -d --name erza-ci -e ERZA_DAEMON_TOKEN=ci-smoke erza:ci
+          for i in $(seq 1 30); do
+            if docker exec erza-ci curl -sf -m 2 http://127.0.0.1:4319/health >/tmp/erza-health.json 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec erza-ci curl -sf -m 2 http://127.0.0.1:4319/health > /tmp/erza-health.json || { echo "daemon did not become healthy"; docker logs erza-ci; exit 1; }
+          echo "health: $(cat /tmp/erza-health.json)"
+          grep -q '"status":"ok"' /tmp/erza-health.json || { echo "unexpected health payload"; exit 1; }
+          grep -q '"auth":true' /tmp/erza-health.json || { echo "expected auth:true (ERZA_DAEMON_TOKEN set)"; exit 1; }
+          code=$(docker exec erza-ci curl -s -o /tmp/erza-noauth.json -w "%{http_code}" -m 2 http://127.0.0.1:4319/sessions)
+          [ "$code" = 401 ] || { echo "expected 401 without token, got $code"; exit 1; }
+          grep -q "invalid or missing x-erza-token" /tmp/erza-noauth.json || { echo "unexpected 401 body"; cat /tmp/erza-noauth.json; exit 1; }
+          body=$(docker exec erza-ci curl -s -m 2 -H "x-erza-token: ci-smoke" http://127.0.0.1:4319/sessions)
+          [ "$body" = '{"sessions":[]}' ] || { echo "unexpected sessions payload: $body"; exit 1; }
+          uid=$(docker exec erza-ci id -u)
+          [ "$uid" = 10001 ] || { echo "expected uid 10001, got $uid"; exit 1; }
+          docker rm -f erza-ci
+      - name: Login to GHCR (main only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag and push image (main only, tag-pinned to the commit sha)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag erza:ci "ghcr.io/bitspark-solutions/erza:${GITHUB_SHA}"
+          docker push "ghcr.io/bitspark-solutions/erza:${GITHUB_SHA}"
+
   # Auto-deployment: on push to main (after fmt/clippy/test/build pass),
   # SSH the release binary to the VPS and install it behind a health
   # check with automatic rollback (scripts/deploy-vps.sh). PRs never

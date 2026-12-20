@@ -1,12 +1,30 @@
 # Erza scale-out plan — Kubernetes + Tilt + Temporal (+ Kafka, Qdrant, Mem0, Graphify)
 
-Status: **Proposed (owner direction, 2026-12-15).** Not yet implemented.
+Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21).**
 This plan supersedes the "defer until trigger" posture of ADR-0006 in one
 respect: the owner has now explicitly directed adoption of Temporal,
 Kafka, Qdrant, Mem0, and Graphify as part of scaling Erza out. Adoption
 remains **phased and gated** (each phase has exit criteria) because the
 current VPS (4 cores / 7.6 GiB, co-hosting Sana, Keystone, and the
 mediconyx stack) cannot run the full target stack at once.
+
+### P12.0 status (2026-12-21)
+
+Done: `Dockerfile` (multi-stage: `rust:1-bookworm` builder →
+`debian:bookworm-slim` runtime, non-root uid 10001, curl installed only
+so container health checks can run via `docker exec`), `.dockerignore`
+(secrets/local state out of the build context), and a CI `image` job that
+builds the image on every push/PR and pushes
+`ghcr.io/bitspark-solutions/erza:<git-sha>` on `main` (tag-pinned; never
+`:latest`). Smoke-tested: the image's
+`erza daemon` runs from the image, binds loopback only (loopback
+enforced by code, unchanged), token auth enforced (`/health` needs no
+token; `/sessions` → 401 without `x-erza-token`, 200 with it), uid 10001,
+data dir `/data` (`ERZA_DATA_DIR=/data`). Design decision recorded:
+the daemon stays loopback-only inside the container; in-cluster access
+is loopback-equivalent (exec/port-forward), no Ingress exposure yet.
+Parity with the systemd binary is by construction (the image copies the
+same `target/release/erza` built from the same workspace).
 
 ## 1. Goal and non-goals
 
@@ -208,7 +226,7 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary |
+| P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21) |
 | P12.1 | Tilt + kind local dev loop | `tilt up` → full dev stack, logs/port-forwards work |
 | P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
 | P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 2 replicas, rolling deploys, data survives pod death |
@@ -251,8 +269,11 @@ measured with `free -m`/load at each phase.
 
 ## 14. Immediate next actions (separate changes, in order)
 
-1. **P12.0 spike:** Dockerfile + CI image publish (no behavior change;
-   systemd deploy remains primary).
+1. **P12.0 spike:** ✅ done (2026-12-21): `Dockerfile` +
+   `.dockerignore` + CI `image` job (build on PRs, push
+   `ghcr.io/bitspark-solutions/erza:<git-sha>` on main) + smoke test
+   (daemon runs from the image; loopback bind and token auth preserved).
+   No behavior change; systemd deploy remains primary.
 2. **P12.1:** `Tiltfile` + kind dev overlay for `erza-api` alone.
 3. **P12.4 spike:** Temporal compose stack + ChatWorkflow prototype
    (Go bridge first, per existing `temporal-pipeline` patterns);

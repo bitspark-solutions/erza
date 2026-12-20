@@ -1,0 +1,12 @@
+# Keep the build context small and never bake secrets/local state into the image.
+.git
+target
+**/target
+data
+workspace
+secrets.env
+secrets.enc.env
+erza-age-key.txt
+*.db
+*.db-wal
+*.db-shm

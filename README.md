@@ -69,6 +69,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test            # unit + e2e (mock provider; no network/credentials needed)
 ```
 
+## Container image (Phase 12 P12.0)
+
+`Dockerfile` builds a multi-stage image (rust:1-bookworm builder →
+debian:bookworm-slim runtime, non-root uid 10001). CI builds it on every
+push/PR and pushes `ghcr.io/bitspark-solutions/erza:<git-sha>` on
+`main` (tag-pinned; never `:latest`). The daemon keeps its loopback-only
+bind inside the container; reach it with `docker exec` (loopback
+equivalent, no public exposure). Data dir is `/data`
+(`ERZA_DATA_DIR=/data`).
+
+```bash
+docker build -t erza:ci -f Dockerfile .
+docker run -d --name erza-ci -e ERZA_DAEMON_TOKEN=... erza:ci
+docker exec erza-ci curl -s http://127.0.0.1:4319/health
+```
+
+See `docs/scale-out-plan.md` for the phased scale-out plan.
+
 ## Layout
 
 ```
@@ -81,6 +99,8 @@ crates/erza-agent/     execution loop, layered prompt builder (Erza identity
 apps/erza-cli/         the `erza` binary
 docs/                  architecture, ADRs, Hermes study, infrastructure, roadmap
 scripts/erza.service   systemd template (Phase 9 daemon deployment)
+Dockerfile            multi-stage container image (Phase 12 P12.0)
+.dockerignore         keeps secrets/local state out of the image build context
 ```
 
 ## Configuration
