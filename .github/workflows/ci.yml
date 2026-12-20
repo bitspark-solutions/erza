@@ -83,7 +83,16 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           docker tag erza:ci "ghcr.io/bitspark-solutions/erza:${GITHUB_SHA}"
-          docker push "ghcr.io/bitspark-solutions/erza:${GITHUB_SHA}"
+          ref="ghcr.io/bitspark-solutions/erza:${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if docker push "$ref"; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          echo "image push failed after 3 attempts"
+          exit 1
 
   # Auto-deployment: on push to main (after fmt/clippy/test/build pass),
   # SSH the release binary to the VPS and install it behind a health
