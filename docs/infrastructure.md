@@ -84,6 +84,9 @@ Single-purpose clean SSH sessions (key auth, `BatchMode`), Sana untouched:
   `/usr/local/bin/erza.prev`, installs, restarts `erza.service`,
   health-checks `/health`, rolls back on failure. `/var/lib/erza`
   (config/secrets/DB) untouched by deploys.
+- **Scheduler verified (2026-12-15):** 60s interval test job ran through
+  the daemon tick (`scheduled:<name>` session, usage recorded), then was
+  deleted — production state remains *no seed schedules* (owner decision).
 - **Secrets backend:** standalone SOPS+age per ADR-0008 (decision
   2026-12-15). Keystone (M2-live on this host) migration deferred to its
   M3 service identities; Erza startup must not depend on OpenBao unseal

@@ -174,7 +174,9 @@ Loss of both = re-create provider keys; no other state depends on them.
    re-verification with one fresh prompt still recommended
 4. ✅ Daemon: `/health` ok, authenticated `/run` 200, unauth `/sessions` 401
    (oversized-prompt 413 is unit-tested; live probe optional)
-5. ⏳ Scheduler: add a 1-minute test job, confirm `scheduled:<name>` session runs
+5. ✅ Scheduler (2026-12-15): 60s test job `sched-smoke` ran via daemon
+   tick (`scheduled run completed`, session `e81e1fb0-…`, sessions 2→3,
+   +1,057 tokens); test job deleted afterwards — no schedules at rest
 6. ⏳ Phase 10: `collab plan` dry-run → live dispatch → receiver confirms receipt
 7. ✅ Restart VPS service (2026-12-15 model switch): restart succeeded,
    service `active`, `doctor` all-pass, live `/run` 200 after restart
