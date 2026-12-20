@@ -63,9 +63,10 @@ jobs:
           echo "health: $(cat /tmp/erza-health.json)"
           grep -q '"status":"ok"' /tmp/erza-health.json || { echo "unexpected health payload"; exit 1; }
           grep -q '"auth":true' /tmp/erza-health.json || { echo "expected auth:true (ERZA_DAEMON_TOKEN set)"; exit 1; }
-          code=$(docker exec erza-ci curl -s -o /tmp/erza-noauth.json -w "%{http_code}" -m 2 http://127.0.0.1:4319/sessions)
+          code=$(docker exec erza-ci curl -s -o /dev/null -w "%{http_code}" -m 2 http://127.0.0.1:4319/sessions)
           [ "$code" = 401 ] || { echo "expected 401 without token, got $code"; exit 1; }
-          grep -q "invalid or missing x-erza-token" /tmp/erza-noauth.json || { echo "unexpected 401 body"; cat /tmp/erza-noauth.json; exit 1; }
+          body=$(docker exec erza-ci curl -s -m 2 http://127.0.0.1:4319/sessions)
+          grep -q "invalid or missing x-erza-token" <<<"$body" || { echo "unexpected 401 body"; echo "$body"; exit 1; }
           body=$(docker exec erza-ci curl -s -m 2 -H "x-erza-token: ci-smoke" http://127.0.0.1:4319/sessions)
           [ "$body" = '{"sessions":[]}' ] || { echo "unexpected sessions payload: $body"; exit 1; }
           uid=$(docker exec erza-ci id -u)
