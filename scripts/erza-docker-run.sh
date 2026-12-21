@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Erza container launcher (VPS/systemd): decrypt secrets.enc.env into the
 # environment, then (re)create the container from the built image. The
-# container runs the daemon with /var/lib/erza mounted at /data; the
+# container runs the daemon with /var/lib/erza mounted at /var/lib/erza
+# (the VPS config.toml sets runtime.data_dir = "/var/lib/erza"); the
 # daemon binds loopback-only inside the container, so it is probed via
 # `docker exec` (curl is present in the image).
 #
@@ -19,7 +20,11 @@ SECRETS_FILE="${ERZA_SECRETS_FILE:-/var/lib/erza/secrets.enc.env}"
 IMAGE="${ERZA_IMAGE:-erza:main}"
 CONTAINER_NAME="${ERZA_CONTAINER_NAME:-erza}"
 DATA_HOST="/var/lib/erza"
-DATA_CONTAINER="/data"
+# The VPS config.toml sets runtime.data_dir = "/var/lib/erza", so the
+# data dir must be mounted at the same path inside the container. The
+# image also sets ERZA_DATA_DIR=/data; /data is bind-mounted to the
+# same host directory so a config-less install still persists data.
+DATA_CONTAINER="/var/lib/erza"
 # Host erza user (uid/gid) so files written into the mounted data dir keep
 # their existing ownership (the image's own uid 10001 is intentionally not
 # used here).
@@ -59,6 +64,7 @@ docker run -d --name "$CONTAINER_NAME" \
   --restart unless-stopped \
   --user "$RUN_USER" \
   -v "$DATA_HOST:$DATA_CONTAINER" \
+  -v "$DATA_HOST:/data" \
   --env-file "$envfile" \
   "$IMAGE"
 

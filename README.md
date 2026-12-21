@@ -152,7 +152,8 @@ On the VPS, the container launcher `scripts/erza-docker-run.sh` (installed
 to `/usr/local/bin/erza-docker-run.sh`, see `scripts/erza-docker.service`)
 decrypts `/var/lib/erza/secrets.enc.env` into the environment and (re)creates
 the container from the image built on the VPS (`erza:main`), with
-`/var/lib/erza` mounted at `/data` and the container process running as the
+`/var/lib/erza` mounted at `/var/lib/erza` (the VPS config sets
+`runtime.data_dir = "/var/lib/erza"`) and the container process running as the
 host `erza` user (uid 999/gid 985) so data files keep their ownership. Plain
 `sops -d` is used because sops 3.13.3's `exec-env` fails with trailing command
 args (verified; ADR-0008). There the age key file (0600, user `erza`) is the

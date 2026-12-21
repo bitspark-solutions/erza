@@ -32,7 +32,8 @@ which pulls the repo, installs `scripts/erza-docker.service` +
 `scripts/erza-docker-run.sh`, removes the legacy binary unit/launcher,
 builds the image on the VPS (`erza:main`), and restarts the service
 (launcher recreates the container: `/var/lib/erza` mounted at
-`/data`, container process runs as the host `erza` user (uid 999/gid
+`/var/lib/erza` (the VPS config sets `runtime.data_dir`), container
+process runs as the host `erza` user (uid 999/gid
 985) so data files keep ownership; secrets via sops-decrypted env;
 daemon loopback-only, probed via `docker exec`).
 
