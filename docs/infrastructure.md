@@ -57,7 +57,7 @@ Single-purpose clean SSH sessions (key auth, `BatchMode`), Sana untouched:
 - **Service:** user `erza` (system), `/var/lib/erza` (0755 `erza:erza`),
   `secrets.enc.env` + `erza-age-key.txt` at `0600 erza:erza` (staging
   copies in `~/erza-deploy` shredded/removed after install),
-  `/usr/local/bin/erza-run.sh` + `/etc/systemd/system/erza.service`
+  `/usr/local/bin/erza-docker-run.sh` + `/etc/systemd/system/erza-docker.service`
   installed; profile created with `erza init` as `erza` (defaults:
   `allow_write_tools=false, approval_mode=deny` — owner decision).
 - **Verified live:** `erza doctor` via the launcher all-pass (credentials
@@ -78,11 +78,11 @@ Single-purpose clean SSH sessions (key auth, `BatchMode`), Sana untouched:
   and repo default remain `gpt-4o-mini`.
 - **Auto-deployment (2026-12-15):** push to `main` → GitHub Actions CI
   gates (fmt/clippy/test/build) → deploy job SSHs the release binary to
-  `~/erza-deploy-incoming/` with a dedicated key (secret `VPS_SSH_KEY`;
-  host key pinned via variable `VPS_KNOWN_HOSTS`) →
-  `scripts/deploy-vps.sh` verifies SHA256+ELF, backs up
-  `/usr/local/bin/erza.prev`, installs, restarts `erza.service`,
-  health-checks `/health`, rolls back on failure. `/var/lib/erza`
+  VPS (dedicated key, secret `VPS_SSH_KEY`; host key pinned via variable
+  `VPS_KNOWN_HOSTS`) → the script pulls the repo, installs the
+  container unit + launcher from the repo, removes the legacy binary
+  service, builds the image on the VPS, restarts the service (which
+  recreates the container with the new image). `/var/lib/erza`
   (config/secrets/DB) untouched by deploys.
 - **Scheduler verified (2026-12-15):** 60s interval test job ran through
   the daemon tick (`scheduled:<name>` session, usage recorded), then was
@@ -111,13 +111,14 @@ ls -la ~/.local/share/erza 2>/dev/null || echo "no existing Erza data dir"
 - Context budgeting + top-k memory retrieval keep per-turn tokens bounded;
   usage is recorded per completion (`usage_records`) for cost visibility.
 - Deployment: copy release binary + `erza init` a dedicated data dir per
-  profile; Phase 9 adds `scripts/erza.service` (systemd template already in repo).
+  profile; Phase 9 adds the systemd unit; Phase 12 replaces it with the
+  container (`scripts/erza-docker.service`).
 
 ## Secrets: SOPS simple secret (ADR-0008)
 
 Owner decision (2026-12-13): SOPS + age protected by one simple passphrase
 locally; on the VPS the 0600 age key file under `/var/lib/erza` is the secret
-(systems can't prompt) and the `scripts/erza-run.sh` launcher decrypts values
+(systems can't prompt) and the `scripts/erza-docker-run.sh` launcher decrypts values
 into the daemon's environment (plain `sops -d`; `sops exec-env` fails with
 trailing args in sops 3.13.3 — verified, see ADR-0008).
 Templates/helpers in repo (`.sops.yaml` placeholder public key,

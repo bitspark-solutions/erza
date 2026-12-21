@@ -22,19 +22,6 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --release --workspace
-      - name: Stage release artifact (main only, for VPS deploy)
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        run: |
-          mkdir -p dist
-          cp target/release/erza dist/erza
-          (cd dist && sha256sum erza > erza.sha256)
-          cat dist/erza.sha256
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        with:
-          name: erza-linux
-          path: dist/
-          if-no-files-found: error
 
   # Container image (Phase 12 P12.0): build the image, smoke-test that
   # the daemon runs from it (loopback bind preserved, token auth
@@ -95,11 +82,14 @@ jobs:
           exit 1
 
   # Auto-deployment: on push to main (after fmt/clippy/test/build pass),
-  # SSH the release binary to the VPS and install it behind a health
-  # check with automatic rollback (scripts/deploy-vps.sh). PRs never
-  # deploy. Requires repo secret VPS_SSH_KEY (dedicated deploy key,
-  # public half in the VPS user's authorized_keys) and repo variable
-  # VPS_KNOWN_HOSTS (pinned host key). See docs/production-checklist.md §2.
+  # run the VPS container redeploy (scripts/deploy-docker.sh, executed
+  # on the VPS via SSH): pull the repo, install the container unit +
+  # launcher from the repo, remove the legacy binary deployment, build
+  # the image on the VPS, and restart the service (which recreates the
+  # container with the new image). PRs never deploy. Requires repo
+  # secret VPS_SSH_KEY (dedicated deploy key, public half in the VPS
+  # user's authorized_keys) and repo variable VPS_KNOWN_HOSTS (pinned
+  # host key). See docs/production-checklist.md §2.
   deploy:
     needs: check
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -110,10 +100,6 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: erza-linux
-          path: dist
       - name: Configure SSH (dedicated deploy key, pinned host key)
         env:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
@@ -126,14 +112,12 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
-      - name: Transfer binary to VPS staging
-        run: |
-          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@vps1.bitsparksolutions.com 'mkdir -p ~/erza-deploy-incoming'
-          scp -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes dist/erza dist/erza.sha256 scripts/deploy-vps.sh ubuntu@vps1.bitsparksolutions.com:erza-deploy-incoming/
-      - name: Install + restart on VPS (health-checked, auto-rollback)
-        run: |
-          EXPECTED_SHA="$(awk '{print $1}' dist/erza.sha256)"
-          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@vps1.bitsparksolutions.com "bash ~/erza-deploy-incoming/deploy-vps.sh ~/erza-deploy-incoming/erza $EXPECTED_SHA ${{ github.sha }}"
+      - name: Ensure VPS staging dir
+        run: ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@vps1.bitsparksolutions.com 'mkdir -p ~/erza-deploy-incoming'
+      - name: Transfer deploy script to VPS staging
+        run: scp -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes scripts/deploy-docker.sh ubuntu@vps1.bitsparksolutions.com:erza-deploy-incoming/
+      - name: Run VPS redeploy (container)
+        run: ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@vps1.bitsparksolutions.com "bash ~/erza-deploy-incoming/deploy-docker.sh"
       - name: Clean VPS staging (always)
         if: always()
         run: ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@vps1.bitsparksolutions.com 'rm -rf ~/erza-deploy-incoming' || true

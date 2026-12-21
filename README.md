@@ -10,6 +10,13 @@ independently of the existing Hermes-based agent Sana.
 LLM provider (streaming) → agent loop → permission-gated file tools →
 SQLite persistence → restart → session resume. See `docs/roadmap.md`.
 
+![Erza icon](docs/assets/erza-icon.png)
+
+Erza's expressive wink animation: ![Erza wink](docs/assets/erza-wink.gif)
+
+A minimal UI scaffold is in `ui/` (icon on top, animation slots from
+`ui/animations.json`; more animations can be added by appending slots).
+
 ## Quickstart
 
 ```bash
@@ -98,7 +105,7 @@ crates/erza-agent/     execution loop, layered prompt builder (Erza identity
                        compiled into the core system prompt), skills discovery
 apps/erza-cli/         the `erza` binary
 docs/                  architecture, ADRs, Hermes study, infrastructure, roadmap
-scripts/erza.service   systemd template (Phase 9 daemon deployment)
+scripts/erza-docker.service + scripts/erza-docker-run.sh (container service, Phase 12)
 Dockerfile            multi-stage container image (Phase 12 P12.0)
 .dockerignore         keeps secrets/local state out of the image build context
 ```
@@ -141,10 +148,13 @@ source scripts/load-secrets.sh         # decrypts into THIS shell only
 ./target/release/erza doctor
 ```
 
-On the VPS, the launcher `scripts/erza-run.sh` (installed to
-`/usr/local/bin/erza-run.sh`, see `scripts/erza.service`) decrypts
-`/var/lib/erza/secrets.enc.env` into the environment and execs `erza daemon` —
-plain `sops -d`, because sops 3.13.3's `exec-env` fails with trailing command
+On the VPS, the container launcher `scripts/erza-docker-run.sh` (installed
+to `/usr/local/bin/erza-docker-run.sh`, see `scripts/erza-docker.service`)
+decrypts `/var/lib/erza/secrets.enc.env` into the environment and (re)creates
+the container from the image built on the VPS (`erza:main`), with
+`/var/lib/erza` mounted at `/data` and the container process running as the
+host `erza` user (uid 999/gid 985) so data files keep their ownership. Plain
+`sops -d` is used because sops 3.13.3's `exec-env` fails with trailing command
 args (verified; ADR-0008). There the age key file (0600, user `erza`) is the
 secret, since a service cannot prompt for a passphrase.
 

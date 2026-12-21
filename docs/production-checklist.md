@@ -70,15 +70,17 @@ Staging copies removed from the VPS home dir. Details:
 `docs/infrastructure.md`. Remaining §6 items: scheduler test job (5) and
 service-restart check (7) — optional confirmations, no blockers.
 
-**Auto-deployment (2026-12-15):** every push to `main` now deploys
-automatically — CI (fmt/clippy/test/build) → deploy job uploads the
-release binary via SSH using a dedicated deploy key (repo secret
-`VPS_SSH_KEY`, public half in the VPS `ubuntu` user's `authorized_keys`;
-host key pinned via repo variable `VPS_KNOWN_HOSTS`) →
-`scripts/deploy-vps.sh` on the VPS verifies SHA256 + ELF, backs up the
-current binary to `/usr/local/bin/erza.prev`, installs, restarts, and
-health-checks `/health` — rolling back automatically on failure.
-Config/secrets/data under `/var/lib/erza` are never touched by deploys.
+**Auto-deployment (2026-12-15, container):** every push to `main` now
+deploys automatically — CI (fmt/clippy/test/build) → deploy job
+uploads `scripts/deploy-docker.sh` via SSH using a dedicated deploy
+key (repo secret `VPS_SSH_KEY`, public half in the VPS `ubuntu`
+user's `authorized_keys`; host key pinned via repo variable
+`VPS_KNOWN_HOSTS`) → `scripts/deploy-docker.sh` on the VPS pulls
+the repo, installs the container unit + launcher from the repo,
+removes the legacy binary service, builds the image on the VPS,
+restarts the service (which recreates the container with the new
+image) and health-checks via `docker exec`. Config/secrets/data
+under `/var/lib/erza` are never touched by deploys.
 PRs never deploy; manual runs via *workflow_dispatch* on the CI workflow.
 Rotating the deploy key: generate a new keypair, replace the secret +
 the `authorized_keys` line, done.
@@ -100,17 +102,16 @@ Erza: move the OpenBao bootstrap file to the owner's password manager.)
 Deployment itself (already prepared in repo):
 
 ```bash
-# On the VPS, as documented in scripts/erza.service:
-sudo useradd --system --home /var/lib/erza erza 2>/dev/null || true
-sudo install -m 0755 erza-binary /usr/local/bin/erza
-sudo install -m 0755 scripts/erza-run.sh /usr/local/bin/erza-run.sh
+# On the VPS, as documented in scripts/erza-docker.service:
+sudo install -m 0755 scripts/erza-docker-run.sh /usr/local/bin/erza-docker-run.sh
 # Secrets: /var/lib/erza/secrets.enc.env (encrypted) + age key 0600 owned by erza
-sudo cp scripts/erza.service /etc/systemd/system/erza.service
-sudo systemctl daemon-reload && sudo systemctl enable --now erza
+sudo cp scripts/erza-docker.service /etc/systemd/system/erza-docker.service
+sudo systemctl daemon-reload && sudo systemctl enable --now erza-docker
 ```
 
-**Done when:** `curl localhost:4319/health` (from the VPS) returns ok with
-limits reported, and `journalctl -u erza` shows clean startup/shutdown.
+**Done when:** `docker exec erza curl -sf http://127.0.0.1:4319/health`
+(from the VPS) returns ok with limits reported, and `journalctl -u
+erza-docker` shows clean startup/shutdown.
 
 ## 3. Phase 10 live integrations — currently dry-run complete
 

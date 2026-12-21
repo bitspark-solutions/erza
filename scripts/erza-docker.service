@@ -1,0 +1,22 @@
+# Erza Runtime (Docker container) — replaces the binary service (Phase 12).
+# Runs the container built on the VPS (erza:main), with /var/lib/erza
+# mounted at /data, secrets passed via env, and the daemon loopback-only
+# (probed via `docker exec`; curl is in the image).
+#
+# Install (on the VPS):
+#   sudo install -m 0755 scripts/erza-docker-run.sh /usr/local/bin/
+#   sudo cp scripts/erza-docker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now erza-docker
+[Unit]
+Description=Erza Runtime (Docker container)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/erza-docker-run.sh
+# The launcher (re)creates the container and waits for the daemon health.
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

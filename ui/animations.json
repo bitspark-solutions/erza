@@ -1,0 +1,9 @@
+{
+  "slots": [
+    { "name": "wink", "src": "../docs/assets/erza-wink.gif", "loop": true },
+    { "name": "work", "src": null },
+    { "name": "idle", "src": null },
+    { "name": "thinking", "src": null },
+    { "name": "companion", "src": null }
+  ]
+}

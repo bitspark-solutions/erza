@@ -46,9 +46,10 @@ separate identity/secrets/lifecycle, per the standing constraint).
   memory, outbox events, interval schedules), loopback-only daemon
   (`127.0.0.1:4319`, `x-erza-token` auth), argv-only tools with `deny`
   approvals in daemon mode.
-- Deployed on the VPS as `erza.service` next to Sana; GitHub Actions
-  auto-deploys on push to `main` (health-checked, rollback on failure).
-- Secrets: SOPS + age (`scripts/erza-run.sh` decrypts at startup).
+- Deployed on the VPS as a Docker container (`erza-docker.service`,
+  image built on the VPS via `scripts/deploy-docker.sh`); GitHub Actions
+  auto-deploys on push to `main` (health-checked via `docker exec`).
+- Secrets: SOPS + age (`scripts/erza-docker-run.sh` decrypts at startup).
 - Collaboration: Phase 10 outbox + dry-run planners complete; live Sana
   endpoint/contract still pending.
 - Local assets that de-risk this plan: `temporal-pipeline` (Go + NestJS
