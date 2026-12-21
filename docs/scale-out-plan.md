@@ -26,6 +26,16 @@ is loopback-equivalent (exec/port-forward), no Ingress exposure yet.
 Parity with the systemd binary is by construction (the image copies the
 same `target/release/erza` built from the same workspace).
 
+VPS deployment (container, replaces the binary service): on push to
+`main`, the CI deploy job runs `scripts/deploy-docker.sh` on the VPS,
+which pulls the repo, installs `scripts/erza-docker.service` +
+`scripts/erza-docker-run.sh`, removes the legacy binary unit/launcher,
+builds the image on the VPS (`erza:main`), and restarts the service
+(launcher recreates the container: `/var/lib/erza` mounted at
+`/data`, container process runs as the host `erza` user (uid 999/gid
+985) so data files keep ownership; secrets via sops-decrypted env;
+daemon loopback-only, probed via `docker exec`).
+
 ## 1. Goal and non-goals
 
 **Goal:** Erza evolves from one binary + SQLite on one VPS into a
@@ -227,7 +237,7 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21) |
+| P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21); VPS container redeploy via `scripts/deploy-docker.sh` (2026-12-22) |
 | P12.1 | Tilt + kind local dev loop | `tilt up` → full dev stack, logs/port-forwards work |
 | P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
 | P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 2 replicas, rolling deploys, data survives pod death |
