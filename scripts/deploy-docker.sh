@@ -26,6 +26,7 @@ sudo rm -f /usr/local/bin/erza
 sudo rm -f /usr/local/bin/erza.prev
 
 sudo systemctl daemon-reload
+sudo systemctl enable erza-docker.service
 
 # Build the container image on the VPS.
 docker build -t "$IMAGE" -f "$REPO/Dockerfile" "$REPO"
