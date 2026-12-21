@@ -15,9 +15,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# The VPS docker CLI uses the "kiri" context (see /home/ubuntu/.docker/config.json);
-# without this the root-run launcher would target a different (empty) daemon.
-Environment=DOCKER_CONTEXT=kiri
+# The VPS images live in the "kiri" docker context (endpoint
+# unix:///run/kiri/docker.sock; see /home/ubuntu/.docker/config.json).
+# The unit runs as root, whose docker defaults to a different (empty)
+# daemon, so point root's docker at the kiri endpoint.
+Environment=DOCKER_HOST=unix:///run/kiri/docker.sock
 ExecStart=/usr/local/bin/erza-docker-run.sh
 # The launcher (re)creates the container and waits for the daemon health.
 RemainAfterExit=yes
