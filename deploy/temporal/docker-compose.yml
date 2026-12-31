@@ -1,0 +1,75 @@
+# P12.4 spike: Temporal dev stack + Go bridge worker (docs/scale-out-plan.md §6.1).
+#
+# Patterned after the local temporal-pipeline project: Temporal server
+# (auto-setup) on PostgreSQL 16, Temporal UI, and a Go worker that owns
+# ChatWorkflow while activities call Erza's daemon API (POST /run).
+#
+# The Erza daemon binds loopback only (127.0.0.1:4319) and is NOT part of
+# this compose file. Run it on the host, and let the worker container reach
+# it via host.docker.internal (host-gateway). Docker Desktop forwards
+# host.docker.internal to the host loopback; on Linux the daemon's
+# loopback-only bind needs a host-network worker instead (see README).
+#
+# Ports follow temporal-pipeline exactly: 7233 (Temporal gRPC),
+# 8080 (UI), 5432 (PostgreSQL). TEMPORAL_POSTGRES_PORT lets a local stack
+# avoid a 5432 clash with other projects (default stays 5432).
+
+services:
+  postgresql:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+    ports:
+      - "${TEMPORAL_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - temporal-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.26.2
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: temporal
+      POSTGRES_SEEDS: postgresql
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+    ports:
+      - "7233:7233"
+    volumes:
+      - ./temporal-config:/etc/temporal/config/dynamicconfig
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    depends_on:
+      - temporal
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:3000
+    ports:
+      - "8080:8080"
+
+  go-worker:
+    build: ./go-worker
+    depends_on:
+      - temporal
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      CHAT_TASK_QUEUE: ${CHAT_TASK_QUEUE:-chat-task-queue}
+      # Erza daemon on the host (loopback-only bind).
+      ERZA_API_URL: ${ERZA_API_URL:-http://host.docker.internal:4319}
+      ERZA_DAEMON_TOKEN: ${ERZA_DAEMON_TOKEN:-dev-token}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: on-failure
+
+volumes:
+  temporal-postgres-data:

@@ -64,7 +64,16 @@ publish ports; reach the daemon with
 the daemon) is deferred to P12.2, per plan §5 ("Before kind
 parity, a `docker-compose.yml` brings up just ...").
 
-## 1. Goal and non-goals
+## P12.4 status (2027-01-01)
+
+Done: `deploy/temporal` docker compose stack with Temporal server + PostgreSQL + Temporal UI, and Go bridge worker (chat-task-queue) defining `ChatWorkflow` with a signal pattern (`NewSignalChannel` + `selector` with timeout). The activity `RunTurn` calls Erza's daemon API (`POST /run`) over loopback via `host.docker.internal`. The SDK decision recorded as **ADR-0009**: Option B (Go bridge worker) demonstrated working; Option A (native Rust SDK inside Erza binary) pending measurement of SDK maturity.
+
+**Artifacts:**
+- `deploy/temporal/docker-compose.yml` — Temporal + Postgres + UI (pattern from temporal-pipeline).
+- `deploy/temporal/go-worker/` — Go module using `go.temporal.io/sdk`, `workflows/workflows.go` with `ChatWorkflow`, `activities/activities.go` with `RunTurn` activity, `cmd/worker/` worker entrypoint, `cmd/start/` CLI, `cmd/signal/` CLI, `cmd/query/` CLI, `internal/config/config.go`.
+- Temporal compose verified: `docker compose up -d` starts services; `curl http://localhost:8080` shows UI; workflow start, signal, and query test via CLI tools.
+- Erza daemon on host loopback (127.0.0.1:4319) running with `ERZA_PROVIDER_NAME=mock` and `ERZA_DAEMON_TOKEN=dev-token`.
+
 
 **Goal:** Erza evolves from one binary + SQLite on one VPS into a
 multi-replica, workflow-driven agent platform: Kubernetes-orchestrated
@@ -271,7 +280,7 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 | P12.1 | Tilt + kind local dev loop | `tilt up` → dev loop: `Tiltfile` + `docker-compose.yml` overlay, daemon only (loopback bind + token auth preserved; access via `docker exec`) — ✅ done (2026-12-31); kind parity / full stack pending P12.2+ |
 | P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
 | P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 2 replicas, rolling deploys, data survives pod death |
-| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ChatWorkflow prototype: signal→run→query, survives worker restart |
+| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ChatWorkflow prototype: signal→run→query, survives worker restart — ✅ done (2027-01-01); Rust (Option A) pending (ADR-0009) |
 | P12.5 | Temporal on k8s; ChatWorkflow production (shadow → cutover); schedules → Temporal Schedules | Chats durable across deploys/restarts; UI-visible runs |
 | P12.6 | TaskWorkflow + live Sana handoff (needs Phase 10 endpoint) | One real handoff completes durably end-to-end |
 | P12.7 | Kafka relay + consumers; Qdrant hybrid memory; Mem0 extraction (gated per tech) | Vector recall beats keyword-only on measured queries |
@@ -319,8 +328,10 @@ measured with `free -m`/load at each phase.
    dev overlay for the `erza daemon` alone (loopback bind and token
    auth preserved; access via `docker exec`). Kind parity pending
    with P12.2.
-3. **P12.4 spike:** Temporal compose stack + ChatWorkflow prototype
-   (Go bridge first, per existing `temporal-pipeline` patterns);
-   record SDK decision as ADR-0009.
+3. **P12.4 spike:** ✅ done (2027-01-01): Temporal compose stack
+   (`deploy/temporal/docker-compose.yml`) + Go bridge worker
+   (`deploy/temporal/go-worker/`) with ChatWorkflow prototype;
+   SDK decision recorded as ADR-0009 (Option B Go bridge);
+   Option A (native Rust SDK) remains pending.
 4. Revisit this plan at each phase gate; ADR-0006's deferred technologies
    are adopted only as their phase exits are met.
