@@ -18,7 +18,10 @@ re-implementation clause).
 name the environment variable only. The sync `postgres` client runs on a
 dedicated `erza-postgres` worker thread behind an `mpsc` channel because the
 client drives its own Tokio runtime internally. Connect timeout is 5s; sessions
-set `statement_timeout = '30s'` and `lock_timeout = '5s'`. A failed statement
+set `statement_timeout = '30s'` and `lock_timeout = '5s'`. Client-side network
+bounds keep a partitioned/blackholed server from blocking a turn indefinitely:
+`tcp_user_timeout = 30s` (a no-op where `TCP_USER_TIMEOUT` is unsupported) and
+TCP keepalives (idle 30s, interval 10s, 3 retries) for dead peers. A failed statement
 is returned to the caller and never retried; the worker drops the client and
 reconnects on the next call. Postgres uses plain TCP (`NoTls`) in P12.3;
 managed TLS endpoints are a follow-up.
@@ -78,15 +81,17 @@ stop the daemon and CLI writers, migrate, then set `POSTGRES_URL` and start
 again. The source is opened read-only and never modified or deleted.
 
 Preflight runs before any Postgres writes and refuses with a count report when
-the source has duplicate `memory_items (profile_id, content)` groups or
-foreign-key orphans (sessions→profiles, messages/tool_calls/usage→sessions,
-memory_items→profiles). Copy runs in one transaction in FK order
-(`profiles`, `sessions`, `messages`, `tool_calls`, `usage_records`,
-`memory_items`, `outbox_events`, `scheduled_jobs`), preserves primary keys and
-`seq`, uses `ON CONFLICT DO NOTHING` for idempotence, and advances the
+the source has duplicate `memory_items (profile_id, content)` groups, duplicate
+`messages (session_id, seq)` pairs, or foreign-key orphans (sessions→profiles,
+messages/tool_calls/usage→sessions, memory_items→profiles). Copy runs in one
+transaction in FK order (`profiles`, `sessions`, `messages`, `tool_calls`,
+`usage_records`, `memory_items`, `outbox_events`, `scheduled_jobs`), preserves
+primary keys and `seq`, uses bare `ON CONFLICT DO NOTHING` for idempotence
+(including target conflicts on non-PK unique keys), and advances the
 `messages`/`usage_records` identity sequences. After commit, target counts
 must be >= source counts (`TableMigration` reports source/inserted/target).
-Migration never runs automatically.
+Migration never runs automatically and executes on a dedicated thread so the
+sync `postgres` client's runtime never nests inside the CLI's async runtime.
 
 ## Isolation and k8s rollout
 

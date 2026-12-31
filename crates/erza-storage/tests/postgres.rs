@@ -1,7 +1,7 @@
 use erza_core::{Message, ToolCall, Usage};
 use erza_storage::migrate_sqlite_to_postgres;
 use erza_storage::{PostgresStorage, SqliteStorage, Storage, StorageError};
-use std::sync::Mutex;
+use std::sync::{Arc, Barrier, Mutex};
 
 static DB_LOCK: Mutex<()> = Mutex::new(());
 
@@ -221,6 +221,44 @@ fn claim_due_schedules_advances_once() {
 }
 
 #[test]
+fn concurrent_claims_return_due_schedule_once() {
+    let Some((storage, _guard)) = fresh_postgres() else {
+        return;
+    };
+    let url = pg_url().unwrap();
+    let id = storage
+        .add_schedule("erza", "hourly-check", "check status", 3600)
+        .unwrap();
+    let jobs = storage.list_schedules("erza").unwrap();
+    let far = jobs[0].next_run_at + 10;
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let url = url.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let s = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+                barrier.wait();
+                s.claim_due_schedules("erza", far)
+                    .unwrap()
+                    .into_iter()
+                    .map(|j| j.id)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    for h in handles {
+        claimed.extend(h.join().unwrap());
+    }
+    assert_eq!(claimed, vec![id.clone()]);
+    let jobs = storage.list_schedules("erza").unwrap();
+    assert_eq!(jobs[0].last_run_at, Some(far));
+    assert_eq!(jobs[0].next_run_at, far + 3600);
+    assert!(storage.claim_due_schedules("erza", far).unwrap().is_empty());
+}
+
+#[test]
 fn usage_totals_sum_records() {
     let Some((storage, _guard)) = fresh_postgres() else {
         return;
@@ -331,6 +369,108 @@ fn migration_copies_all_tables_and_is_idempotent() {
     );
     let report2 = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap();
     assert!(report2.tables.iter().all(|t| t.inserted == 0));
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migration_refuses_duplicate_message_sequences() {
+    let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("erza-migrate-msgdup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sqlite_path = dir.join("msgdup.db");
+    let sid = {
+        let s = SqliteStorage::open(&sqlite_path, "erza", "Erza").unwrap();
+        let sid = s.create_session("erza", "dup-seq").unwrap();
+        s.append_messages(&sid, &[Message::user("hi")]).unwrap();
+        sid
+    };
+    {
+        let raw = rusqlite::Connection::open(&sqlite_path).unwrap();
+        let seq: i64 = raw
+            .query_row("SELECT seq FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        raw.execute(
+            "INSERT INTO messages (session_id, role, content, tool_calls_json, seq, created_at)
+             VALUES (?1, 'user', 'dup', '[]', ?2, 1)",
+            rusqlite::params![sid, seq],
+        )
+        .unwrap();
+    }
+    let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    truncate(&url);
+    let err = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("migration preflight failed"), "err: {msg}");
+    assert!(msg.contains("messages (session_id, seq)"), "err: {msg}");
+    let target = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    assert!(target.list_sessions("erza").unwrap().is_empty());
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migration_skips_target_conflicts_on_non_id_unique_keys() {
+    let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("erza-migrate-conflict-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sqlite_path = dir.join("conflict.db");
+    let sid = {
+        let s = SqliteStorage::open(&sqlite_path, "erza", "Erza").unwrap();
+        let sid = s.create_session("erza", "migrated").unwrap();
+        s.append_messages(&sid, &[Message::user("source msg")])
+            .unwrap();
+        s.add_memory("erza", "fact", "shared fact", None).unwrap();
+        sid
+    };
+    let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    truncate(&url);
+    let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    {
+        let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        raw.execute(
+            "INSERT INTO sessions (id, profile_id, title, created_at, updated_at)
+             VALUES ($1, 'erza', 'target', 1, 1)",
+            &[&sid],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO messages (id, session_id, role, content, tool_calls_json, seq, created_at)
+             VALUES (99, $1, 'assistant', 'target msg', '[]', 0, 1)",
+            &[&sid],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO memory_items (id, profile_id, category, content, created_at, updated_at)
+             VALUES ('target-mem', 'erza', 'fact', 'shared fact', 1, 1)",
+            &[],
+        )
+        .unwrap();
+    }
+    let report = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap();
+    let inserted: std::collections::HashMap<_, _> = report
+        .tables
+        .iter()
+        .map(|t| (t.table, t.inserted))
+        .collect();
+    assert_eq!(inserted["sessions"], 0);
+    assert_eq!(inserted["messages"], 0);
+    assert_eq!(inserted["memory_items"], 0);
+    let s2 = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    let sessions = s2.list_sessions("erza").unwrap();
+    assert_eq!(sessions.len(), 1);
+    let msgs = s2.load_messages(&sid).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].content.as_deref(), Some("target msg"));
+    let memory = s2.list_memory("erza", 10).unwrap();
+    assert_eq!(memory.len(), 1);
+    assert_eq!(memory[0].content, "shared fact");
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
 }

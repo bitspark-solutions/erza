@@ -146,3 +146,73 @@ fn storage_migrate_requires_postgres_url() {
         "stderr:\n{stderr}"
     );
 }
+
+fn init_data_dir(tag: &str) -> (PathBuf, PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let data_dir = std::env::temp_dir().join(format!("erza-{tag}-{}-{nanos}", std::process::id()));
+    let out = erza()
+        .args(["init", "--data-dir"])
+        .arg(&data_dir)
+        .env_remove("POSTGRES_URL")
+        .output()
+        .expect("init");
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let config = data_dir.join("config.toml");
+    (data_dir, config)
+}
+
+#[test]
+fn storage_migrate_unreachable_postgres_fails_without_panic() {
+    let (data_dir, config) = init_data_dir("migrate-unreachable");
+    let out = erza()
+        .arg("--config")
+        .arg(&config)
+        .args(["storage", "migrate"])
+        .env(
+            "POSTGRES_URL",
+            "postgres://erza:supersecret@127.0.0.1:1/erza",
+        )
+        .output()
+        .expect("run erza");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected failure:\nstderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "stderr:\n{stderr}");
+    assert!(
+        !stderr.contains("Cannot start a runtime from within a runtime"),
+        "stderr:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn storage_migrate_unreachable_postgres_names_env_without_leaking_secret() {
+    let (data_dir, config) = init_data_dir("migrate-error-context");
+    let out = erza()
+        .arg("--config")
+        .arg(&config)
+        .args(["storage", "migrate"])
+        .env(
+            "POSTGRES_URL",
+            "postgres://erza:supersecret@127.0.0.1:1/erza",
+        )
+        .output()
+        .expect("run erza");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected failure:\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("POSTGRES_URL"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("supersecret"), "leaked secret:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

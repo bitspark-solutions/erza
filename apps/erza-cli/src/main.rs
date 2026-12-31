@@ -1341,7 +1341,8 @@ fn cmd_storage(config_path: Option<&Path>, action: StorageAction) -> Result<()> 
                 .ok_or_else(|| anyhow!("POSTGRES_URL is not set"))?;
             let cfg = load_config(config_path)?;
             let path = sqlite.unwrap_or_else(|| cfg.database_path());
-            let report = migrate_sqlite_to_postgres(&path, &url).map_err(|e| anyhow!(e))?;
+            let report = migrate_sqlite_to_postgres(&path, &url)
+                .map_err(|e| anyhow!("migrating to postgres storage (POSTGRES_URL): {e}"))?;
             for entry in &report.tables {
                 println!(
                     "{}: source={} inserted={} target={}",

@@ -145,11 +145,25 @@ fn pg_err(e: postgres::Error) -> StorageError {
     StorageError::Postgres(e.to_string())
 }
 
-pub(crate) fn connect_client(database_url: &str) -> Result<postgres::Client> {
+fn client_config(database_url: &str) -> Result<postgres::Config> {
     let mut config: postgres::Config = database_url
         .parse()
         .map_err(|_| StorageError::Postgres("invalid connection URL".into()))?;
     config.connect_timeout(Duration::from_secs(5));
+    // Client-side bounds for blackholed/partitioned peers: server-side
+    // statement_timeout/lock_timeout cannot fire if packets are not reaching
+    // the server. tcp_user_timeout is platform-dependent (no-op where
+    // TCP_USER_TIMEOUT is unsupported); keepalives cover idle dead peers.
+    config.tcp_user_timeout(Duration::from_secs(30));
+    config.keepalives(true);
+    config.keepalives_idle(Duration::from_secs(30));
+    config.keepalives_interval(Duration::from_secs(10));
+    config.keepalives_retries(3);
+    Ok(config)
+}
+
+pub(crate) fn connect_client(database_url: &str) -> Result<postgres::Client> {
+    let config = client_config(database_url)?;
     let mut client = config.connect(postgres::NoTls).map_err(pg_err)?;
     client
         .batch_execute("SET statement_timeout = '30s'; SET lock_timeout = '5s';")
@@ -891,5 +905,33 @@ impl Storage for PostgresStorage {
                 total_tokens: t as u64,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_config_sets_connect_and_network_timeouts() {
+        let config = client_config("postgres://user:pw@localhost:5432/erza").unwrap();
+        assert_eq!(config.get_connect_timeout(), Some(&Duration::from_secs(5)));
+        assert_eq!(
+            config.get_tcp_user_timeout(),
+            Some(&Duration::from_secs(30))
+        );
+        assert!(config.get_keepalives());
+        assert_eq!(config.get_keepalives_idle(), Duration::from_secs(30));
+        assert_eq!(
+            config.get_keepalives_interval(),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(config.get_keepalives_retries(), Some(3));
+    }
+
+    #[test]
+    fn client_config_rejects_malformed_url() {
+        let err = client_config("not a postgres url").unwrap_err();
+        assert!(err.to_string().contains("invalid connection URL"));
     }
 }

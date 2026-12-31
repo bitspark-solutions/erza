@@ -1,9 +1,10 @@
 //! Explicit SQLite → PostgreSQL migration (P12.3). The source database is
-//! assumed quiescent. Preflight refuses duplicate memory content (Postgres
-//! has a unique constraint SQLite never enforced) and foreign-key orphans
-//! before anything is written. Copies preserve primary keys, message `seq`
-//! and timestamps, use `ON CONFLICT DO NOTHING`, never modify the source, and
-//! verify per-table counts after commit.
+//! assumed quiescent. Preflight refuses duplicate memory content and message
+//! `(session_id, seq)` pairs (Postgres has unique constraints SQLite never
+//! enforced) and foreign-key orphans before anything is written. Copies
+//! preserve primary keys, message `seq` and timestamps, use bare
+//! `ON CONFLICT DO NOTHING`, never modify the source, and verify per-table
+//! counts after commit.
 
 use crate::db::{Result, StorageError};
 use crate::postgres::{connect_client, ensure_schema};
@@ -47,6 +48,18 @@ fn run_preflight(conn: &Connection) -> Result<()> {
     if duplicates > 0 {
         issues.push(format!(
             "duplicate memory_items (profile_id, content) groups: {duplicates}"
+        ));
+    }
+    let msg_duplicates = sqlite_count(
+        conn,
+        "SELECT COUNT(*) FROM (
+             SELECT session_id, seq FROM messages
+             GROUP BY session_id, seq HAVING COUNT(*) > 1
+         )",
+    )?;
+    if msg_duplicates > 0 {
+        issues.push(format!(
+            "duplicate messages (session_id, seq) groups: {msg_duplicates}"
         ));
     }
     let orphan_checks = [
@@ -116,7 +129,7 @@ fn copy_profiles(conn: &Connection, tx: &mut postgres::Transaction<'_>) -> Resul
         inserted += tx
             .execute(
                 "INSERT INTO profiles (profile_id, name, created_at) VALUES ($1, $2, $3)
-                 ON CONFLICT (profile_id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[profile_id, name, created_at],
             )
             .map_err(pg_err)?;
@@ -152,7 +165,7 @@ fn copy_sessions(conn: &Connection, tx: &mut postgres::Transaction<'_>) -> Resul
             .execute(
                 "INSERT INTO sessions (id, profile_id, title, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[id, profile_id, title, created_at, updated_at],
             )
             .map_err(pg_err)?;
@@ -195,7 +208,7 @@ fn copy_messages(conn: &Connection, tx: &mut postgres::Transaction<'_>) -> Resul
             .execute(
                 "INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, name, seq, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[
                     id,
                     session_id,
@@ -250,7 +263,7 @@ fn copy_tool_calls(
             .execute(
                 "INSERT INTO tool_calls (id, session_id, tool_name, arguments_json, result_content, is_error, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[
                     id,
                     session_id,
@@ -313,7 +326,7 @@ fn copy_usage_records(
             .execute(
                 "INSERT INTO usage_records (id, session_id, provider, model, prompt_tokens, completion_tokens, total_tokens, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[
                     id,
                     session_id,
@@ -366,7 +379,7 @@ fn copy_memory_items(
             .execute(
                 "INSERT INTO memory_items (id, profile_id, category, content, source_session_id, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[
                     id,
                     profile_id,
@@ -433,7 +446,7 @@ fn copy_outbox_events(
             .execute(
                 "INSERT INTO outbox_events (id, event_type, profile_id, session_id, payload_json, status, attempts, last_error, created_at, sent_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[
                     id,
                     event_type,
@@ -493,7 +506,7 @@ fn copy_scheduled_jobs(
             .execute(
                 "INSERT INTO scheduled_jobs (id, profile_id, name, prompt, every_secs, enabled, last_run_at, next_run_at, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
                 &[
                     id,
                     profile_id,
@@ -516,10 +529,27 @@ fn copy_scheduled_jobs(
     })
 }
 
+/// Runs the migration on a dedicated thread. The sync `postgres` client builds
+/// its own Tokio runtime, so connecting from inside the CLI's async runtime
+/// would panic; a plain thread keeps migration callable from both sync and
+/// async callers.
 pub fn migrate_sqlite_to_postgres(
     sqlite_path: &Path,
     database_url: &str,
 ) -> Result<MigrationReport> {
+    let sqlite_path = sqlite_path.to_path_buf();
+    let database_url = database_url.to_string();
+    let handle = std::thread::Builder::new()
+        .name("erza-migrate".into())
+        .spawn(move || migrate_on_thread(&sqlite_path, &database_url))
+        .map_err(|e| StorageError::Postgres(format!("starting migration thread: {e}")))?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(_) => Err(StorageError::Postgres("migration worker panicked".into())),
+    }
+}
+
+fn migrate_on_thread(sqlite_path: &Path, database_url: &str) -> Result<MigrationReport> {
     let conn = Connection::open_with_flags(
         sqlite_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
