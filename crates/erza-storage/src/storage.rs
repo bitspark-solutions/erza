@@ -170,8 +170,7 @@ pub trait Storage: Send + Sync {
         every_secs: i64,
     ) -> Result<String>;
     fn list_schedules(&self, profile_id: &str) -> Result<Vec<ScheduledJob>>;
-    fn due_schedules(&self, profile_id: &str, now_ts: i64) -> Result<Vec<ScheduledJob>>;
-    fn mark_schedule_ran(&self, id: &str, ran_at: i64) -> Result<()>;
+    fn claim_due_schedules(&self, profile_id: &str, now_ts: i64) -> Result<Vec<ScheduledJob>>;
     fn delete_schedule(&self, id: &str) -> Result<()>;
 
     fn record_usage(
@@ -299,12 +298,8 @@ impl Storage for SqliteStorage {
         self.list_schedules_impl(profile_id)
     }
 
-    fn due_schedules(&self, profile_id: &str, now_ts: i64) -> Result<Vec<ScheduledJob>> {
-        self.due_schedules_impl(profile_id, now_ts)
-    }
-
-    fn mark_schedule_ran(&self, id: &str, ran_at: i64) -> Result<()> {
-        self.mark_schedule_ran_impl(id, ran_at)
+    fn claim_due_schedules(&self, profile_id: &str, now_ts: i64) -> Result<Vec<ScheduledJob>> {
+        self.claim_due_schedules_impl(profile_id, now_ts)
     }
 
     fn delete_schedule(&self, id: &str) -> Result<()> {

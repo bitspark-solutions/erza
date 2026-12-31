@@ -1308,7 +1308,7 @@ fn spawn_scheduler(storage: Arc<dyn Storage>, agent: Arc<AgentLoop>, profile_id:
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let due = storage
-                .due_schedules(&profile_id, now_ts)
+                .claim_due_schedules(&profile_id, now_ts)
                 .unwrap_or_default();
             for job in due {
                 let title = format!("scheduled:{}", job.name);
@@ -1331,7 +1331,6 @@ fn spawn_scheduler(storage: Arc<dyn Storage>, agent: Arc<AgentLoop>, profile_id:
                         tracing::warn!(job = %job.name, error = %e, "scheduled run: session create failed")
                     }
                 }
-                let _ = storage.mark_schedule_ran(&job.id, now_ts);
             }
         }
     });
