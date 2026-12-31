@@ -2,7 +2,9 @@
 //! the agent loop every N seconds. Persisted in SQLite; the daemon ticks
 //! every few seconds and executes due jobs in dedicated sessions.
 
-use crate::db::{now, Result, Storage, StorageError};
+use crate::db::{now, Result, SqliteStorage, StorageError};
+#[cfg(test)]
+use crate::storage::Storage;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -36,8 +38,8 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledJob> {
 const JOB_COLS: &str =
     "id, profile_id, name, prompt, every_secs, enabled, last_run_at, next_run_at, created_at";
 
-impl Storage {
-    pub fn add_schedule(
+impl SqliteStorage {
+    pub(crate) fn add_schedule_impl(
         &self,
         profile_id: &str,
         name: &str,
@@ -68,7 +70,7 @@ impl Storage {
         Ok(id)
     }
 
-    pub fn list_schedules(&self, profile_id: &str) -> Result<Vec<ScheduledJob>> {
+    pub(crate) fn list_schedules_impl(&self, profile_id: &str) -> Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {JOB_COLS} FROM scheduled_jobs WHERE profile_id = ?1 ORDER BY next_run_at ASC"
@@ -81,7 +83,11 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn due_schedules(&self, profile_id: &str, now_ts: i64) -> Result<Vec<ScheduledJob>> {
+    pub(crate) fn due_schedules_impl(
+        &self,
+        profile_id: &str,
+        now_ts: i64,
+    ) -> Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {JOB_COLS} FROM scheduled_jobs
@@ -97,7 +103,7 @@ impl Storage {
     }
 
     /// After a run: last_run_at = ran_at, next_run_at = ran_at + every_secs.
-    pub fn mark_schedule_ran(&self, id: &str, ran_at: i64) -> Result<()> {
+    pub(crate) fn mark_schedule_ran_impl(&self, id: &str, ran_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let every: i64 = conn.query_row(
             "SELECT every_secs FROM scheduled_jobs WHERE id = ?1",
@@ -111,7 +117,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn delete_schedule(&self, id: &str) -> Result<()> {
+    pub(crate) fn delete_schedule_impl(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
             "DELETE FROM scheduled_jobs WHERE id = ?1",
@@ -130,7 +136,7 @@ mod tests {
 
     #[test]
     fn schedule_add_due_and_reschedule() {
-        let s = Storage::open_in_memory("erza", "Erza").unwrap();
+        let s = SqliteStorage::open_in_memory("erza", "Erza").unwrap();
         let id = s
             .add_schedule("erza", "hourly-check", "check status", 3600)
             .unwrap();

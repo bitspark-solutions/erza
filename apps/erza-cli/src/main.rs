@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use erza_agent::{discover_skills, erza_system_instructions, AgentLoop, ContextBuilder};
 use erza_core::{Config, StreamEvent};
-use erza_storage::Storage;
+use erza_storage::{SqliteStorage, Storage};
 use erza_tools::{default_registry, ToolContext};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -224,12 +224,12 @@ fn load_config(path: Option<&Path>) -> Result<Config> {
     Config::load(path).map_err(|e| anyhow!(e))
 }
 
-fn open_storage(cfg: &Config) -> Result<Arc<Storage>> {
+fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
     std::fs::create_dir_all(&cfg.runtime.data_dir)
         .with_context(|| format!("creating data dir {}", cfg.runtime.data_dir.display()))?;
     let db_path = cfg.database_path();
-    Storage::open(&db_path, &cfg.agent.profile_id, &cfg.agent.name)
-        .map(Arc::new)
+    SqliteStorage::open(&db_path, &cfg.agent.profile_id, &cfg.agent.name)
+        .map(|s| Arc::new(s) as Arc<dyn Storage>)
         .map_err(|e| anyhow!("opening database {}: {e}", db_path.display()))
 }
 
@@ -253,7 +253,7 @@ fn tool_context(cfg: &Config) -> ToolContext {
     }
 }
 
-fn build_agent(cfg: &Config, storage: Arc<Storage>, no_stream: bool) -> Result<AgentLoop> {
+fn build_agent(cfg: &Config, storage: Arc<dyn Storage>, no_stream: bool) -> Result<AgentLoop> {
     std::fs::create_dir_all(&cfg.runtime.workspace)
         .with_context(|| format!("creating workspace {}", cfg.runtime.workspace.display()))?;
     let provider = erza_llm::build_provider(cfg).map_err(|e| anyhow!(e))?;
@@ -529,7 +529,7 @@ async fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
 }
 
 async fn get_or_create_session(
-    storage: &Storage,
+    storage: &dyn Storage,
     cfg: &Config,
     session: Option<String>,
     title_hint: &str,
@@ -576,7 +576,7 @@ async fn cmd_run(
             buf
         }
     };
-    let sid = get_or_create_session(&storage, &cfg, session, &prompt_text).await?;
+    let sid = get_or_create_session(storage.as_ref(), &cfg, session, &prompt_text).await?;
     let agent = build_agent(&cfg, storage, no_stream)?;
     let (tx, rx) = if no_stream || !cfg.provider.streaming {
         (None, None)
@@ -618,7 +618,7 @@ async fn cmd_chat(
     let cfg = load_config(config_path)?;
     init_tracing(&cfg);
     let storage = open_storage(&cfg)?;
-    let sid = get_or_create_session(&storage, &cfg, session, "chat").await?;
+    let sid = get_or_create_session(storage.as_ref(), &cfg, session, "chat").await?;
     let agent = build_agent(&cfg, storage.clone(), no_stream)?;
     println!("Erza chat — session {sid}. Type /exit to quit.");
     let stdin = BufReader::new(tokio::io::stdin());
@@ -679,7 +679,7 @@ async fn cmd_chat(
 
 struct DaemonState {
     cfg: Config,
-    storage: Arc<Storage>,
+    storage: Arc<dyn Storage>,
     agent: Arc<AgentLoop>,
     token: Option<String>,
     /// Phase 9 hardening: bounds concurrent /run executions (429 beyond).
@@ -1298,7 +1298,7 @@ fn cmd_schedule(config_path: Option<&Path>, action: ScheduleAction) -> Result<()
 /// the agent loop, each in its own `scheduled:<name>` session. The task is
 /// detached (process exit ends it); a job interrupted by shutdown simply
 /// remains due and runs after the next daemon start.
-fn spawn_scheduler(storage: Arc<Storage>, agent: Arc<AgentLoop>, profile_id: String) {
+fn spawn_scheduler(storage: Arc<dyn Storage>, agent: Arc<AgentLoop>, profile_id: String) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {

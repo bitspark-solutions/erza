@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
     registry: Arc<ToolRegistry>,
-    storage: Arc<Storage>,
+    storage: Arc<dyn Storage>,
     context: ContextBuilder,
     tool_ctx: ToolContext,
     profile_id: String,
@@ -42,7 +42,7 @@ impl AgentLoop {
     pub fn new(
         provider: Arc<dyn LlmProvider>,
         registry: Arc<ToolRegistry>,
-        storage: Arc<Storage>,
+        storage: Arc<dyn Storage>,
         context: ContextBuilder,
         tool_ctx: ToolContext,
         profile_id: String,
@@ -252,14 +252,15 @@ mod tests {
     use super::*;
     use crate::skills::discover_skills;
     use erza_llm::MockProvider;
-    use erza_storage::Storage;
+    use erza_storage::SqliteStorage;
     use std::path::PathBuf;
 
     fn make_loop(
         script: Vec<erza_llm::CompletionResponse>,
         workspace: PathBuf,
-    ) -> (AgentLoop, Arc<Storage>, String) {
-        let storage = Arc::new(Storage::open_in_memory("erza", "Erza").unwrap());
+    ) -> (AgentLoop, Arc<dyn Storage>, String) {
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
         let sid = storage.create_session("erza", "test").unwrap();
         let _ = discover_skills(PathBuf::new().as_path());
         let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(script));
@@ -329,7 +330,8 @@ mod tests {
     #[tokio::test]
     async fn streaming_turn_forwards_events_and_completes() {
         let ws = std::env::temp_dir();
-        let storage = Arc::new(Storage::open_in_memory("erza", "Erza").unwrap());
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
         let sid = storage.create_session("erza", "stream").unwrap();
         let provider: Arc<dyn LlmProvider> =
             Arc::new(MockProvider::new(vec![MockProvider::text_response(

@@ -1,4 +1,6 @@
-use crate::db::{now, Result, Storage, StorageError};
+use crate::db::{now, Result, SqliteStorage, StorageError};
+#[cfg(test)]
+use crate::storage::Storage;
 use erza_core::{Message, Role, ToolCall};
 use uuid::Uuid;
 
@@ -12,8 +14,8 @@ pub struct SessionMeta {
     pub message_count: i64,
 }
 
-impl Storage {
-    pub fn create_session(&self, profile_id: &str, title: &str) -> Result<String> {
+impl SqliteStorage {
+    pub(crate) fn create_session_impl(&self, profile_id: &str, title: &str) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let t = now();
         let conn = self.conn.lock().unwrap();
@@ -32,7 +34,7 @@ impl Storage {
         Ok(id)
     }
 
-    pub fn list_sessions(&self, profile_id: &str) -> Result<Vec<SessionMeta>> {
+    pub(crate) fn list_sessions_impl(&self, profile_id: &str) -> Result<Vec<SessionMeta>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.profile_id, s.title, s.created_at, s.updated_at,
@@ -56,7 +58,7 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+    pub(crate) fn delete_session_impl(&self, session_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
             "DELETE FROM sessions WHERE id = ?1",
@@ -68,7 +70,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn session_exists(&self, session_id: &str) -> Result<bool> {
+    pub(crate) fn session_exists_impl(&self, session_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sessions WHERE id = ?1",
@@ -81,7 +83,11 @@ impl Storage {
     /// Profile-scoped existence check. `session_exists` is intentionally not
     /// profile-scoped (it only filters by id); this one guarantees isolation by
     /// requiring both id and profile_id to match.
-    pub fn session_in_profile(&self, profile_id: &str, session_id: &str) -> Result<bool> {
+    pub(crate) fn session_in_profile_impl(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+    ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sessions WHERE id = ?1 AND profile_id = ?2",
@@ -92,7 +98,7 @@ impl Storage {
     }
 
     /// Append one message, assigning the next sequence number. Returns seq.
-    pub fn append_message(&self, session_id: &str, msg: &Message) -> Result<i64> {
+    pub(crate) fn append_message_impl(&self, session_id: &str, msg: &Message) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let seq = next_seq(&conn, session_id)?;
         insert_message(&conn, session_id, msg, seq)?;
@@ -104,7 +110,7 @@ impl Storage {
     }
 
     /// Append several messages atomically.
-    pub fn append_messages(&self, session_id: &str, msgs: &[Message]) -> Result<()> {
+    pub(crate) fn append_messages_impl(&self, session_id: &str, msgs: &[Message]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let base_seq = next_seq(&tx, session_id)?;
@@ -119,7 +125,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn load_messages(&self, session_id: &str) -> Result<Vec<Message>> {
+    pub(crate) fn load_messages_impl(&self, session_id: &str) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT role, content, tool_calls_json, tool_call_id, name FROM messages
@@ -145,7 +151,7 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn record_tool_call(
+    pub(crate) fn record_tool_call_impl(
         &self,
         session_id: &str,
         call: &ToolCall,
@@ -212,14 +218,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("test.db");
         let sid = {
-            let s = Storage::open(&db, "erza", "Erza").unwrap();
+            let s = SqliteStorage::open(&db, "erza", "Erza").unwrap();
             let sid = s.create_session("erza", "t").unwrap();
             s.append_messages(&sid, &[Message::user("hi"), Message::assistant("hello")])
                 .unwrap();
             sid
         };
         // Reopen: simulates process restart + resume.
-        let s2 = Storage::open(&db, "erza", "Erza").unwrap();
+        let s2 = SqliteStorage::open(&db, "erza", "Erza").unwrap();
         let msgs = s2.load_messages(&sid).unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[1].content.as_deref(), Some("hello"));
@@ -232,10 +238,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("test.db");
         let sid = {
-            let s = Storage::open(&db, "profile-a", "A").unwrap();
+            let s = SqliteStorage::open(&db, "profile-a", "A").unwrap();
             s.create_session("profile-a", "t").unwrap()
         };
-        let s = Storage::open(&db, "profile-a", "A").unwrap();
+        let s = SqliteStorage::open(&db, "profile-a", "A").unwrap();
         assert!(s.session_in_profile("profile-a", &sid).unwrap());
         assert!(!s.session_in_profile("profile-b", &sid).unwrap());
         assert!(!s.session_in_profile("profile-a", "unknown").unwrap());

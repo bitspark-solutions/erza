@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_profile_next ON scheduled_jobs(profile_id, next_run_at);
 "#;
 
-pub struct Storage {
+pub struct SqliteStorage {
     pub(crate) conn: Mutex<rusqlite::Connection>,
     pub(crate) fts_available: bool,
     path: PathBuf,
@@ -118,7 +118,7 @@ pub(crate) fn now() -> i64 {
     now_secs()
 }
 
-impl Storage {
+impl SqliteStorage {
     /// Open (creating if needed) the database at `path`, run migrations, seed profile.
     pub fn open(path: &Path, profile_id: &str, profile_name: &str) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -179,9 +179,11 @@ impl Storage {
     pub fn fts_available(&self) -> bool {
         self.fts_available
     }
+}
 
+impl SqliteStorage {
     /// Record one completion's usage. Session may be NULL for unattached calls.
-    pub fn record_usage(
+    pub(crate) fn record_usage_impl(
         &self,
         session_id: Option<&str>,
         provider: &str,
@@ -205,7 +207,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn total_usage(&self) -> Result<erza_core::Usage> {
+    pub(crate) fn total_usage_impl(&self) -> Result<erza_core::Usage> {
         let conn = self.conn.lock().unwrap();
         let (p, c, t): (i64, i64, i64) = conn.query_row(
             "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_records",
@@ -217,5 +219,19 @@ impl Storage {
             completion_tokens: c as u64,
             total_tokens: t as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_storage_is_usable_as_trait_object() {
+        let s: Box<dyn crate::Storage> =
+            Box::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
+        assert_eq!(s.backend_name(), "sqlite");
+        let sid = s.create_session("erza", "t").unwrap();
+        assert!(s.session_exists(&sid).unwrap());
     }
 }

@@ -6,9 +6,11 @@ pub mod memory;
 pub mod outbox;
 pub mod schedules;
 pub mod sessions;
+pub mod storage;
 
-pub use db::{Storage, StorageError};
+pub use db::{SqliteStorage, StorageError};
 pub use memory::MemoryItem;
 pub use outbox::OutboxEvent;
 pub use schedules::ScheduledJob;
 pub use sessions::SessionMeta;
+pub use storage::Storage;

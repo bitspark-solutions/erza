@@ -4,7 +4,9 @@
 //! This is the Kafka-class event seam from ADR-0006, at SQLite scale:
 //! at-least-once delivery, bounded retries, no broker to operate.
 
-use crate::db::{now, Result, Storage};
+use crate::db::{now, Result, SqliteStorage};
+#[cfg(test)]
+use crate::storage::Storage;
 use rusqlite::Connection;
 use serde::Serialize;
 use uuid::Uuid;
@@ -50,8 +52,8 @@ pub(crate) fn enqueue_conn(
     Ok(id)
 }
 
-impl Storage {
-    pub fn enqueue_event(
+impl SqliteStorage {
+    pub(crate) fn enqueue_event_impl(
         &self,
         profile_id: &str,
         event_type: &str,
@@ -62,7 +64,7 @@ impl Storage {
         enqueue_conn(&conn, profile_id, event_type, session_id, payload)
     }
 
-    pub fn list_events(
+    pub(crate) fn list_events_impl(
         &self,
         profile_id: &str,
         status: Option<&str>,
@@ -86,11 +88,7 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn list_pending_events(&self, profile_id: &str, limit: usize) -> Result<Vec<OutboxEvent>> {
-        self.list_events(profile_id, Some("pending"), limit)
-    }
-
-    pub fn mark_event_sent(&self, id: &str) -> Result<()> {
+    pub(crate) fn mark_event_sent_impl(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE outbox_events SET status = 'sent', sent_at = ?1, last_error = NULL WHERE id = ?2",
@@ -101,7 +99,7 @@ impl Storage {
 
     /// Record a failed dispatch attempt. Returns the new attempt count;
     /// status becomes 'failed' (dead) once MAX_ATTEMPTS is reached.
-    pub fn mark_event_failed(&self, id: &str, error: &str) -> Result<i64> {
+    pub(crate) fn mark_event_failed_impl(&self, id: &str, error: &str) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let truncated: String = error.chars().take(500).collect();
         conn.execute(
@@ -142,7 +140,7 @@ mod tests {
 
     #[test]
     fn enqueue_dispatch_lifecycle() {
-        let s = Storage::open_in_memory("erza", "Erza").unwrap();
+        let s = SqliteStorage::open_in_memory("erza", "Erza").unwrap();
         let id = s
             .enqueue_event(
                 "erza",
