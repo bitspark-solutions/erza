@@ -1,0 +1,5 @@
+- op: remove
+  path: /spec/maxUnavailable
+- op: add
+  path: /spec/minAvailable
+  value: 1

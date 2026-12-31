@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - path: erza-api-patch.yaml
+  - target:
+      group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      name: erza-api
+    path: erza-api-pdb-patch.yaml
