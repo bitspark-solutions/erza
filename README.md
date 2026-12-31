@@ -94,6 +94,16 @@ docker exec erza-ci curl -s http://127.0.0.1:4319/health
 
 See `docs/scale-out-plan.md` for the phased scale-out plan.
 
+## Local dev loop (Phase 12 P12.1)
+
+`Tiltfile` (Starlark) + `docker-compose.yml` give a dev loop via Tilt:
+`tilt up` builds the Erza image from the same `Dockerfile` CI uses and
+runs the dev overlay — a single `erza` service (the daemon only).
+Env defaults: `ERZA_PROVIDER_NAME=mock` (offline) and
+`ERZA_DAEMON_TOKEN=dev-token` (override via host env). The daemon
+keeps its loopback-only bind, so reach it with
+`docker exec erza-dev curl -sf http://127.0.0.1:4319/health`.
+
 ## Layout
 
 ```
@@ -108,6 +118,8 @@ docs/                  architecture, ADRs, Hermes study, infrastructure, roadmap
 scripts/erza-docker.service + scripts/erza-docker-run.sh (container service, Phase 12)
 Dockerfile            multi-stage container image (Phase 12 P12.0)
 .dockerignore         keeps secrets/local state out of the image build context
+Tiltfile             dev loop over docker compose (Phase 12 P12.1)
+docker-compose.yml   dev overlay: erza daemon only (Phase 12 P12.1)
 ```
 
 ## Configuration

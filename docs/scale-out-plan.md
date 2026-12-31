@@ -1,6 +1,6 @@
 # Erza scale-out plan — Kubernetes + Tilt + Temporal (+ Kafka, Qdrant, Mem0, Graphify)
 
-Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21).**
+Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21); P12.1 dev loop done (2026-12-31).**
 This plan supersedes the "defer until trigger" posture of ADR-0006 in one
 respect: the owner has now explicitly directed adoption of Temporal,
 Kafka, Qdrant, Mem0, and Graphify as part of scaling Erza out. Adoption
@@ -36,6 +36,33 @@ builds the image on the VPS (`erza:main`), and restarts the service
 process runs as the host `erza` user (uid 999/gid
 985) so data files keep ownership; secrets via sops-decrypted env;
 daemon loopback-only, probed via `docker exec`).
+
+### P12.1 status (2026-12-31)
+
+Done: the pre-kind-parity dev loop, scoped to the `erza` daemon
+only (the plan's "erza-api" name refers to the daemon workload;
+the binary is `erza daemon`). Artifacts:
+
+- root `Tiltfile` (Tiltfile Starlark): `docker_build('erza:dev',
+  '.', dockerfile='Dockerfile')` (same Dockerfile CI uses) plus
+  `docker_compose('./docker-compose.yml')`.
+- `docker-compose.yml`: the dev overlay — a single `erza`
+  service (daemon only). Env: `ERZA_PROVIDER_NAME=mock`
+  (offline default) and `ERZA_DAEMON_TOKEN` (default `dev-token`,
+  override via host env); `/data` volume-mounted
+  (`ERZA_DATA_DIR=/data` from the image); container healthcheck via
+  `curl` inside the container.
+
+Preserved constraints (unchanged by design): the daemon binds
+loopback only (loopback enforced by code, `runtime.daemon_addr`),
+token auth enforced (`/health` open; `/sessions` → 401 without
+`x-erza-token`), non-root uid 10001, data dir `/data`.
+Because the bind is loopback-only, the dev overlay does not
+publish ports; reach the daemon with
+`docker exec erza-dev curl -sf http://127.0.0.1:4319/health`
+(same access pattern as CI/VPS). Kind parity (k8s overlay for
+the daemon) is deferred to P12.2, per plan §5 ("Before kind
+parity, a `docker-compose.yml` brings up just ...").
 
 ## 1. Goal and non-goals
 
@@ -129,8 +156,10 @@ separate identity/secrets/lifecycle, per the standing constraint).
   Kafka/Qdrant UIs.
 - `live_update` for scripts/config; Rust changes trigger image rebuild
   (acceptable: builder layer caching keeps rebuilds incremental).
-- Before kind parity, a `docker-compose.dev.yml` brings up just
-  Temporal + Postgres + Qdrant + Kafka for backend spikes.
+- Before kind parity, a `docker-compose.yml` brings up just
+  Temporal + Postgres + Qdrant + Kafka for backend spikes. P12.1
+  shipped the daemon-only pre-kind-parity variant of the same file
+  (see P12.1 status above).
 
 ## 6. Temporal design — chats and tasks
 
@@ -239,7 +268,7 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21); VPS container redeploy via `scripts/deploy-docker.sh` (2026-12-22) |
-| P12.1 | Tilt + kind local dev loop | `tilt up` → full dev stack, logs/port-forwards work |
+| P12.1 | Tilt + kind local dev loop | `tilt up` → dev loop: `Tiltfile` + `docker-compose.yml` overlay, daemon only (loopback bind + token auth preserved; access via `docker exec`) — ✅ done (2026-12-31); kind parity / full stack pending P12.2+ |
 | P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
 | P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 2 replicas, rolling deploys, data survives pod death |
 | P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ChatWorkflow prototype: signal→run→query, survives worker restart |
@@ -286,7 +315,10 @@ measured with `free -m`/load at each phase.
    `ghcr.io/bitspark-solutions/erza:<git-sha>` on main) + smoke test
    (daemon runs from the image; loopback bind and token auth preserved).
    No behavior change; systemd deploy remains primary.
-2. **P12.1:** `Tiltfile` + kind dev overlay for `erza-api` alone.
+2. **P12.1:** ✅ done (2026-12-31): `Tiltfile` + `docker-compose.yml`
+   dev overlay for the `erza daemon` alone (loopback bind and token
+   auth preserved; access via `docker exec`). Kind parity pending
+   with P12.2.
 3. **P12.4 spike:** Temporal compose stack + ChatWorkflow prototype
    (Go bridge first, per existing `temporal-pipeline` patterns);
    record SDK decision as ADR-0009.

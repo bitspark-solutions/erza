@@ -1,0 +1,34 @@
+# P12.1 dev overlay: the erza daemon only (docs/scale-out-plan.md §14.2).
+# Pre-kind-parity dev loop: `tilt up` (Tiltfile) runs this compose file.
+#
+# Scoped to the daemon workload (the plan's "erza-api" name refers to
+# the daemon; the binary is `erza daemon`). The daemon keeps its
+# loopback-only bind (127.0.0.1:4319, enforced by code), so this
+# overlay does not publish ports; reach the daemon with
+# `docker exec erza-dev curl -sf http://127.0.0.1:4319/health`
+# (same access pattern as CI and the VPS container).
+
+services:
+  erza:
+    # Image built by the Tiltfile (docker_build('erza:dev', '.', ...))
+    # from the same Dockerfile CI uses.
+    image: erza:dev
+    container_name: erza-dev
+    environment:
+      # Offline dev default: mock provider needs no API key.
+      ERZA_PROVIDER_NAME: mock
+      # Daemon token (default `dev-token`; override via host env).
+      ERZA_DAEMON_TOKEN: ${ERZA_DAEMON_TOKEN:-dev-token}
+    volumes:
+      # Data dir (/data, ERZA_DATA_DIR=/data from the image).
+      - erza-dev-data:/data
+    healthcheck:
+      # curl is installed in the image for exactly this purpose.
+      test: ["CMD", "curl", "-sf", "-m", "2", "http://127.0.0.1:4319/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  erza-dev-data:
