@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: erza-prod
+  labels:
+    app.kubernetes.io/part-of: erza
+    environment: prod

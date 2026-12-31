@@ -1,0 +1,17 @@
+# P12.2 k3s staging overlay on the VPS: SQLite PVC + 1 replica.
+# The systemd production deployment stays untouched.
+#
+# The `erza-daemon-token` Secret is created out-of-band (SOPS/External
+# Secrets in a later phase) and is intentionally not committed.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: erza-staging
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+replicas:
+  - name: erza-api
+    count: 1

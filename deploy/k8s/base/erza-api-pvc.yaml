@@ -1,0 +1,12 @@
+# P12.2 SQLite PVC for the staging namespace (k3s default local-path
+# StorageClass when storageClassName is left unset).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: erza-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

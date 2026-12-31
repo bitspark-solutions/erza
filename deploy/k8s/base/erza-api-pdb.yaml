@@ -1,0 +1,12 @@
+# P12.2 PodDisruptionBudget for the single-replica SQLite staging
+# deployment. maxUnavailable: 1 permits node drains; it tightens to
+# minAvailable: 1 once P12.3 allows >1 replica.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: erza-api
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: erza-api

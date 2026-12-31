@@ -1,0 +1,14 @@
+# P12.2 Kustomize environment map for Erza.
+#
+# dev/staging/prod each have a Kustomize overlay under deploy/k8s;
+# this file records the namespace each overlay renders into.
+environments:
+  dev:
+    overlay: deploy/k8s/overlays/dev
+    namespace: erza-dev
+  staging:
+    overlay: deploy/k8s/overlays/staging
+    namespace: erza-staging
+  prod:
+    overlay: deploy/k8s/overlays/prod
+    namespace: erza-prod
