@@ -21,14 +21,19 @@ spec §11.
 | 9 — Daemon & service | Long-running mode, health, local API, systemd | ✅ Done + **deployed on VPS (2026-12-15)**: loopback API + token auth + graceful shutdown + hardening (413/429, access-log, limits in `/health`); `erza.service` enabled/active on `127.0.0.1:4319` alongside Sana, live `/run` verified (see `docs/infrastructure.md`) |
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | 🔶 Development complete, local-first: SQLite outbox events (`session.created`/`memory.added`/`run.completed`), `erza events dispatch` (JSONL file / HTTPS POST, bounded retries), `erza-core::collab` planners + `erza collab plan` dry-runs (`docs/architecture/collaboration.md`). Live activation parked on endpoints/credentials/VPS access — config-only, no code change |
 | 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | 🔶 Scheduler done (`erza schedule` interval jobs run by daemon tick, e2e-proven; `docs/architecture/scheduler.md`). MCP/plugins/subagents/browser remain trigger-based seams per ADR-0006 — no external servers exist to develop/test them against yet |
-| 12 — Scale-out (planned) | Kubernetes + Tilt orchestration; Temporal workflows for chats/tasks; Kafka, Qdrant, Mem0, Graphify intelligence layer | 🔶 P12.0 done (2026-12-21): `Dockerfile` + `.dockerignore` + CI image job (build on PRs, push `ghcr.io/bitspark-solutions/erza:<sha>` on main) + smoke test (daemon runs from image; loopback bind and token auth preserved). P12.1 done (2026-12-31): `Tiltfile` + `docker-compose.yml` dev overlay (daemon only; loopback bind and token auth preserved; access via `docker exec`). Kind parity / full stack pending P12.2+ — see `docs/scale-out-plan.md` |
+| 12 — Scale-out (planned) | Kubernetes + Tilt; Temporal durable execution; Qdrant vector memory; Mem0 memory extraction; Graphify repository knowledge; Kafka event delivery | 🔶 P12.0 done (2026-12-21); P12.1 done (2026-12-31); P12.4 Temporal compose + Go bridge ChatWorkflow spike done (2027-01-01; Rust SDK comparison pending, ADR-0009). P12.2–3 and P12.5–9 remain per-gate; see `docs/scale-out-plan.md` |
 
-## Technology evaluation
+## Scale-out technology direction
 
-Temporal, Kafka, mem0, Qdrant, and Graphify are evaluated in
-`docs/decisions/0006-external-technology-evaluation.md`: none adopted into the
-core by default; each has a named seam and adoption trigger (memory provider,
-event transport, workflow engine, project graph) revisited at Phases 6/9/10.
+The Phase 12 scale-out plan adopts Temporal, Kafka, Qdrant, Mem0, and
+Graphify as target components, introduced in gated phases rather than in the
+current single-node runtime. Temporal owns durable chat/task workflows and
+schedules; Kafka carries versioned outbox events to independent consumers;
+Qdrant serves vector retrieval; Mem0 extracts and manages long-term memories
+behind the memory provider seam; Graphify builds repository knowledge graphs
+for Erza's context and tools. The current runtime remains SQLite-first until
+the relevant phase gates are implemented. See `docs/scale-out-plan.md` and
+the supersession note in ADR-0006.
 
 ## Remaining work = resource activation only (no code changes)
 
@@ -53,6 +58,8 @@ sequence).
 4. Trigger-based Phase 11 expansions (MCP client, plugins, subagents,
    browser, cron) — build when a concrete external need/server appears
    (ADR-0006).
-5. Scale-out (Phase 12) — Kubernetes + Tilt + Temporal (chat/task
-   workflows), then Kafka/Qdrant/Mem0/Graphify: see
-   `docs/scale-out-plan.md`; starts with the P12.0 containerize spike.
+5. Scale-out (Phase 12) — Kubernetes + Tilt + Temporal (durable chat/task
+   execution), Kafka (outbox event delivery), Qdrant (vector retrieval),
+   Mem0 (memory extraction), and Graphify (repository graphs): see
+   `docs/scale-out-plan.md`; P12.0/P12.1/P12.4 are complete, with later gates
+   still pending.
