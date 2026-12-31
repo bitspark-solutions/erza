@@ -33,5 +33,9 @@ different loopback port. `ERZA_DAEMON_TOKEN` is read from the environment and
 is never stored in the app or displayed. Calls run on a worker thread, and
 the session list refreshes every ten seconds.
 
+The native window is borderless with custom chrome: drag the top bar to move
+it, double-click the bar to maximize/restore, use the top-right controls for
+minimize/maximize/close, and resize from the window edges.
+
 After Cargo has fetched dependencies, both the build and runtime work without
 an internet connection. The mock provider lets the daemon respond offline.

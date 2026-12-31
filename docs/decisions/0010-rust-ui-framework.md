@@ -42,6 +42,19 @@ Sources: [Dioxus 0.7 getting started](https://dioxuslabs.com/learn/0.7/getting_s
 [Iced API docs](https://docs.iced.rs/), and
 [Slint docs](https://docs.slint.dev/latest/docs/slint/guide/platforms/).
 
+## Visual direction (2027-01-01)
+
+Before implementing the console theme, current AI chat UI directions were
+reviewed from official sites and demos: chatcn themes, the AI-Native UI style,
+Quartz/Glaze design systems, and the Lumen ambient-aurora dark template. A
+search for "Ivanto themes" returned no UI theme library (only the ivanto
+public-transport app), so it was not used. The console adopts the dark
+ambient-aurora direction: charcoal canvas, violet-to-pink accent, restrained
+teal secondary, subtle aurora glow, rounded cards, and a document-style
+assistant transcript. The native window is borderless with a custom title bar,
+top-right window controls, a painted 1px border, and edge/corner resize
+handles.
+
 ## Decision
 
 Use `eframe`/`egui` for `apps/erza-ui`, as a native Windows desktop console.
