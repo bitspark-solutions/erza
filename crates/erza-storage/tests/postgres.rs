@@ -1,5 +1,6 @@
 use erza_core::{Message, ToolCall, Usage};
-use erza_storage::{PostgresStorage, Storage, StorageError};
+use erza_storage::migrate_sqlite_to_postgres;
+use erza_storage::{PostgresStorage, SqliteStorage, Storage, StorageError};
 use std::sync::Mutex;
 
 static DB_LOCK: Mutex<()> = Mutex::new(());
@@ -258,4 +259,119 @@ fn usage_totals_sum_records() {
         ),
         (3, 4, 7)
     );
+}
+
+#[test]
+fn migration_copies_all_tables_and_is_idempotent() {
+    let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("erza-migrate-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sqlite_path = dir.join("erza.db");
+    {
+        let s = SqliteStorage::open(&sqlite_path, "erza", "Erza").unwrap();
+        let sid = s.create_session("erza", "migrated").unwrap();
+        s.append_messages(&sid, &[Message::user("hi"), Message::assistant("hello")])
+            .unwrap();
+        s.add_memory("erza", "fact", "migrated memory", None)
+            .unwrap();
+        s.record_usage(
+            Some(&sid),
+            "mock",
+            "mock-model",
+            Usage {
+                prompt_tokens: 1,
+                completion_tokens: 2,
+                total_tokens: 3,
+            },
+        )
+        .unwrap();
+        s.add_schedule("erza", "job", "check", 60).unwrap();
+        s.record_tool_call(
+            &sid,
+            &ToolCall {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "x"}),
+            },
+            "ok",
+            false,
+        )
+        .unwrap();
+    }
+    let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    truncate(&url);
+    let report = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap();
+    let inserted: std::collections::HashMap<_, _> = report
+        .tables
+        .iter()
+        .map(|t| (t.table, t.inserted))
+        .collect();
+    assert_eq!(inserted["profiles"], 1);
+    assert_eq!(inserted["sessions"], 1);
+    assert_eq!(inserted["messages"], 2);
+    assert_eq!(inserted["tool_calls"], 1);
+    assert_eq!(inserted["usage_records"], 1);
+    assert_eq!(inserted["memory_items"], 1);
+    assert_eq!(inserted["outbox_events"], 2); // session.created + memory.added
+    assert_eq!(inserted["scheduled_jobs"], 1);
+    let s2 = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    let sessions = s2.list_sessions("erza").unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].message_count, 2);
+    let msgs = s2.load_messages(&sessions[0].id).unwrap();
+    assert_eq!(msgs[1].content.as_deref(), Some("hello"));
+    assert_eq!(
+        s2.search_memory("erza", "migrated memory", 5)
+            .unwrap()
+            .len(),
+        1
+    );
+    let report2 = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap();
+    assert!(report2.tables.iter().all(|t| t.inserted == 0));
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migration_refuses_duplicate_memory_and_orphans() {
+    let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("erza-migrate-preflight-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sqlite_path = dir.join("dup.db");
+    {
+        let s = SqliteStorage::open(&sqlite_path, "erza", "Erza").unwrap();
+        s.add_memory("erza", "fact", "dup", None).unwrap();
+    }
+    {
+        let raw = rusqlite::Connection::open(&sqlite_path).unwrap();
+        raw.execute("INSERT INTO memory_items (id, profile_id, category, content, source_session_id, created_at, updated_at) VALUES ('dup-2', 'erza', 'fact', 'dup', NULL, 1, 1)", []).unwrap();
+    }
+    let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    truncate(&url);
+    let err = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "err: {err}");
+    let target = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    assert!(target.list_memory("erza", 10).unwrap().is_empty());
+
+    let orphan_path = dir.join("orphan.db");
+    {
+        let s = SqliteStorage::open(&orphan_path, "erza", "Erza").unwrap();
+        s.add_memory("erza", "fact", "valid", None).unwrap();
+    }
+    {
+        let raw = rusqlite::Connection::open(&orphan_path).unwrap();
+        raw.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        raw.execute("INSERT INTO sessions (id, profile_id, title, created_at, updated_at) VALUES ('orphan', 'missing', 't', 1, 1)", []).unwrap();
+    }
+    let err = migrate_sqlite_to_postgres(&orphan_path, &url).unwrap_err();
+    assert!(err.to_string().contains("orphan"), "err: {err}");
+    assert!(target.list_memory("erza", 10).unwrap().is_empty());
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
 }

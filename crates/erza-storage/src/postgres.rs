@@ -131,8 +131,10 @@ impl WorkerState {
             let client = self.client.as_mut().expect("client connected");
             f(client)
         };
-        let closed = self.client.as_ref().map_or(true, |c| c.is_closed());
-        if result.is_err() && closed {
+        if result.is_err() {
+            // A terminated backend can surface as "connection closed" while
+            // is_closed() is not yet set; drop the client so the next call
+            // reconnects. The failed statement itself is never retried.
             self.client = None;
         }
         result
