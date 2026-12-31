@@ -1,5 +1,9 @@
 # Hermes Agent study (Phase 0)
 
+> Current harness reference (Hermes `main` at 2027-01-01): see
+> `docs/hermes-harness-reference.md`. This file remains the historical Phase 0
+> inventory at the commit below.
+
 Reference studied: <https://github.com/NousResearch/hermes-agent> at commit
 `28e99c8ceaaa99323665ba0d97ed2cb099e8561a` (shallow clone, 2026-12-11).
 License: **MIT** (Copyright © 2025 Nous Research). Erza is an independent Rust
