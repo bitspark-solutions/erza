@@ -53,4 +53,8 @@ http://127.0.0.1:4319/health`)
   `YYYY-MM-DD HH:MM:SS_UTC_<small title>`. Then Markdown with
   sections `## What was done`, `## Findings`, `## Next steps`.
   Format details: `worklogs/README.md`.
+- Mirror every worklog entry to the dedicated Notion page
+  "Erza — Worklogs"
+  (https://app.notion.com/p/447e76c53fd381bb89cffd8651fcf938?pvs=204);
+  append a copy of each new entry there.
 - Plans: `.plan/YYYY-MM-DD_<name>.md`.

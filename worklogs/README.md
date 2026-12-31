@@ -52,8 +52,8 @@ instead of pasting large dumps.
 ## Notion mirror
 
 A private draft page on the connected Notion MCP workspace mirrors these
-files (e.g. "FNA Pilot — Worklogs":
-https://app.notion.com/p/442e76c53fd3810cb858fe206fb331e3?pvs=204).
+files ("Erza — Worklogs":
+https://app.notion.com/p/447e76c53fd381bb89cffd8651fcf938?pvs=204).
 
 The local `worklogs/` folder remains the source of truth; future entries
 should also be appended to the Notion page.
