@@ -13,6 +13,8 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY apps/ apps/
+# Only the CLI/daemon is built here. apps/erza-ui is a native Windows desktop
+# console and is intentionally not compiled or copied into the runtime image.
 RUN cargo build --release -p erza-cli
 
 FROM debian:bookworm-slim

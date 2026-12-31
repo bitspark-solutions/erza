@@ -1,5 +1,7 @@
 use std::{
     env,
+    path::PathBuf,
+    process::ExitCode,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1534,7 +1536,13 @@ async fn checked_response(response: reqwest::Response) -> Result<reqwest::Respon
     }
 }
 
-fn main() -> eframe::Result {
+fn main() -> ExitCode {
+    if let Some(reason) = ui_launch_block_reason() {
+        eprintln!("Erza UI unavailable: {reason}.");
+        eprintln!("Starting the Erza CLI instead.");
+        return run_cli_fallback();
+    }
+
     let daemon_url = env::var("ERZA_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
     let token = env::var("ERZA_DAEMON_TOKEN").ok();
     let options = eframe::NativeOptions {
@@ -1544,9 +1552,84 @@ fn main() -> eframe::Result {
             .with_decorations(false),
         ..Default::default()
     };
-    eframe::run_native(
+    match eframe::run_native(
         "Erza Local Console",
         options,
         Box::new(move |_creation_context| Ok(Box::new(ErzaUi::new(daemon_url, token)))),
-    )
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Erza UI could not start: {error}");
+            eprintln!("Starting the Erza CLI instead.");
+            run_cli_fallback()
+        }
+    }
+}
+
+/// Returns `Some(reason)` when there is no usable desktop session and the
+/// launcher should hand off to the CLI/daemon instead of initializing eframe.
+fn ui_launch_block_reason() -> Option<String> {
+    if env::var_os("ERZA_UI_FORCE_UI").is_some() {
+        return None;
+    }
+    if env::var_os("ERZA_UI_FORCE_CLI").is_some() {
+        return Some("ERZA_UI_FORCE_CLI is set".to_owned());
+    }
+
+    #[cfg(target_os = "linux")]
+    if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Some("no graphical display (DISPLAY/WAYLAND_DISPLAY is unset)".to_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    if env::var("SESSIONNAME")
+        .map(|session| session.eq_ignore_ascii_case("Services"))
+        .unwrap_or(false)
+    {
+        return Some("Windows is running in a non-interactive service session".to_owned());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    return Some("this operating system does not support the Erza desktop UI".to_owned());
+
+    None
+}
+
+fn find_cli_binary() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("ERZA_UI_CLI") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let current = env::current_exe().ok()?;
+    let parent = current.parent()?;
+    for name in ["erza.exe", "erza"] {
+        let candidate = parent.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn run_cli_fallback() -> ExitCode {
+    let mut command = match find_cli_binary() {
+        Some(path) => std::process::Command::new(path),
+        None if cfg!(windows) => std::process::Command::new("erza.exe"),
+        None => std::process::Command::new("erza"),
+    };
+    command.args(env::args_os().skip(1));
+    match command.status() {
+        Ok(status) => {
+            let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+            ExitCode::from(code)
+        }
+        Err(error) => {
+            eprintln!("Erza CLI could not be started: {error}");
+            eprintln!("Install the `erza` CLI or run `cargo run -p erza-cli -- --help`.");
+            ExitCode::from(1)
+        }
+    }
 }

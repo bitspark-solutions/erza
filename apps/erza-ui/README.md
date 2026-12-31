@@ -3,6 +3,18 @@
 Native Rust desktop console for the local Erza daemon. It lists sessions and
 can create or continue a session by sending a prompt to `POST /run`.
 
+`erza-ui` is a Windows desktop app for the local profile. It is not part of
+the Linux VPS deployment: the `Dockerfile` builds only `erza-cli`, and the
+runtime image contains only the `erza` daemon binary.
+
+When launched without a usable desktop session (for example a headless Linux
+terminal, a Windows service session, or an unsupported OS), `erza-ui` does
+not initialize the window; it prints why and delegates to the sibling `erza`
+CLI (or `erza` on `PATH`) with the same arguments. The CLI keeps the daemon
+API available (for example `erza daemon`), and its other subcommands work
+normally. Set `ERZA_UI_FORCE_CLI=1` to force this handoff or
+`ERZA_UI_FORCE_UI=1` to force an attempt at the desktop window.
+
 ## Run locally
 
 Initialize an Erza profile once if this machine does not have one yet:

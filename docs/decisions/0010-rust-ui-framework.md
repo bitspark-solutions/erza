@@ -69,11 +69,21 @@ The app reads `ERZA_DAEMON_URL` (default `http://127.0.0.1:4319`) and
 thread so slow daemon calls do not block the window. The default provider
 remains the daemon's existing mock configuration for offline development.
 
+`erza-ui` is also an environment-aware launcher. Before initializing eframe it
+checks for a usable desktop session (headless Linux lacks `DISPLAY`/
+`WAYLAND_DISPLAY`; Windows service sessions are non-interactive; unsupported
+OSes are rejected); if no window can run, or if eframe fails to start, it
+prints the reason and executes the sibling `erza` CLI (or `erza` on `PATH`)
+with the same arguments. That keeps the CLI and loopback daemon API available
+in terminal-only and server environments. `ERZA_UI_FORCE_CLI`/`ERZA_UI_FORCE_UI`
+can override the check.
+
 ## Consequences
 
-- `apps/erza-ui` is included in `cargo build --workspace`, clippy, formatting,
-  and test jobs; no JS/TS toolchain, npm, web bundler, Wasm target, or browser
-  static-file serving is introduced.
+- `apps/erza-ui` is a Windows desktop console, checked by a Windows CI job;
+  Linux CI jobs and the VPS Docker image exclude it (`--exclude erza-ui` /
+  `cargo build -p erza-cli`). No JS/TS toolchain, npm, web bundler, Wasm
+  target, or browser static-file serving is introduced.
 - First-time Cargo builds need the Rust crates available in the Cargo cache
   or a reachable registry. After dependency fetch, the app builds and runs
   offline with `cargo --offline`; CI can reuse its Rust dependency cache.
