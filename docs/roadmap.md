@@ -22,6 +22,7 @@ spec §11.
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | 🔶 Development complete, local-first: SQLite outbox events (`session.created`/`memory.added`/`run.completed`), `erza events dispatch` (JSONL file / HTTPS POST, bounded retries), `erza-core::collab` planners + `erza collab plan` dry-runs (`docs/architecture/collaboration.md`). Live activation parked on endpoints/credentials/VPS access — config-only, no code change |
 | 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | 🔶 Scheduler done (`erza schedule` interval jobs run by daemon tick, e2e-proven; `docs/architecture/scheduler.md`). MCP/plugins/subagents/browser remain trigger-based seams per ADR-0006 — no external servers exist to develop/test them against yet |
 | 12 — Scale-out (planned) | Kubernetes + Tilt; Temporal durable execution; Qdrant vector memory; Mem0 memory extraction; Graphify repository knowledge; Kafka event delivery | 🔶 P12.0 done (2026-12-21); P12.1 done (2026-12-31); P12.4 Temporal compose + Go bridge ChatWorkflow spike done (2027-01-01; Rust SDK comparison pending, ADR-0009). P12.2–3 and P12.5–9 remain per-gate; see `docs/scale-out-plan.md` |
+| 13 — Local UI harness | Native Rust desktop console for daemon sessions and prompts | ✅ MVP implemented in `apps/erza-ui` with ADR-0010; browser delivery remains a separate future decision |
 
 ## Scale-out technology direction
 

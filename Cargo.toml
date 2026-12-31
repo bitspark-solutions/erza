@@ -7,6 +7,7 @@ members = [
     "crates/erza-storage",
     "crates/erza-agent",
     "apps/erza-cli",
+    "apps/erza-ui",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+eframe = { version = "=0.34.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 futures-util = "0.3"
 async-trait = "0.1"
