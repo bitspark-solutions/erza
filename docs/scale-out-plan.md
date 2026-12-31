@@ -279,7 +279,7 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 | P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21); VPS container redeploy via `scripts/deploy-docker.sh` (2026-12-22) |
 | P12.1 | Tilt + kind local dev loop | `tilt up` → dev loop: `Tiltfile` + `docker-compose.yml` overlay, daemon only (loopback bind + token auth preserved; access via `docker exec`) — ✅ done (2026-12-31); kind parity / full stack pending P12.2+ |
 | P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
-| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 2 replicas, rolling deploys, data survives pod death |
+| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 🔶 Storage layer shipped (2027-01-01): sync `Storage` trait + `SqliteStorage`/`PostgresStorage` selected by `POSTGRES_URL`, atomic schedule claims, explicit `erza storage migrate` with preflight, Postgres CI tests, and opt-in `deploy/k8s/components/postgres-storage` RollingUpdate/PDB component. Cluster rollout pending a Postgres endpoint/Secret (`erza-postgres-url`) and workspace sharing remains open; see `docs/architecture/persistence.md` |
 | P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ChatWorkflow prototype: signal→run→query, survives worker restart — ✅ done (2027-01-01); Rust (Option A) pending (ADR-0009) |
 | P12.5 | Temporal on k8s; ChatWorkflow production (shadow → cutover); schedules → Temporal Schedules | Chats durable across deploys/restarts; UI-visible runs |
 | P12.6 | TaskWorkflow + live Sana handoff (needs Phase 10 endpoint) | One real handoff completes durably end-to-end |
@@ -301,9 +301,11 @@ measured with `free -m`/load at each phase.
 ## 13. Risks and open decisions
 
 - **Temporal Rust SDK maturity** — spike decides (Option A vs B, §6.1).
-- **Storage migration effort** — `Storage` is rusqlite-direct today;
-  P12.3 needs a backend trait + Postgres implementation and a data
-  migration path (sessions/messages/memory/outbox/schedules).
+- **Storage migration effort** — `Storage` is now a sync trait with SQLite and
+  Postgres backends plus an explicit SQLite→Postgres migration (P12.3,
+  2027-01-01). Remaining: provision `POSTGRES_URL`/the `erza-postgres-url`
+  Secret, apply the opt-in k8s component for RollingUpdate/PDB, and solve
+  workspace sharing for multi-replica runs.
 - **Workspace sharing** — tool file access assumes one writer; multi-
   replica chat needs per-session workspaces or task-affinity routing
   via Temporal workflow ownership (chat workflow = session owner).
@@ -333,5 +335,12 @@ measured with `free -m`/load at each phase.
    (`deploy/temporal/go-worker/`) with ChatWorkflow prototype;
    SDK decision recorded as ADR-0009 (Option B Go bridge);
    Option A (native Rust SDK) remains pending.
-4. Revisit this plan at each phase gate; ADR-0006's deferred technologies
+4. **P12.3 storage layer:** ✅ done (2027-01-01): `Storage` trait,
+   `SqliteStorage` default, `PostgresStorage` selected by `POSTGRES_URL`
+   (fail-fast, no silent fallback), atomic schedule claims, `erza storage
+   migrate` with preflight/verification, Postgres CI service tests, and the
+   opt-in `deploy/k8s/components/postgres-storage` component for
+   RollingUpdate/PDB. Cluster rollout waits on a Postgres endpoint + Secret
+   `erza-postgres-url`; workspace sharing remains pending.
+5. Revisit this plan at each phase gate; ADR-0006's deferred technologies
    are adopted only as their phase exits are met.
