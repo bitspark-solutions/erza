@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use erza_agent::{discover_skills, erza_system_instructions, AgentLoop, ContextBuilder};
 use erza_core::{Config, StreamEvent};
-use erza_storage::{SqliteStorage, Storage};
+use erza_storage::{migrate_sqlite_to_postgres, PostgresStorage, SqliteStorage, Storage};
 use erza_tools::{default_registry, ToolContext};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -107,6 +107,21 @@ enum Command {
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
+    },
+    /// Storage backend maintenance (P12.3 migration).
+    Storage {
+        #[command(subcommand)]
+        action: StorageAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageAction {
+    /// Copy an existing SQLite database into Postgres (POSTGRES_URL required).
+    Migrate {
+        /// Source SQLite database (default: <data-dir>/erza.db).
+        #[arg(long)]
+        sqlite: Option<PathBuf>,
     },
 }
 
@@ -224,13 +239,31 @@ fn load_config(path: Option<&Path>) -> Result<Config> {
     Config::load(path).map_err(|e| anyhow!(e))
 }
 
-fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
+fn postgres_url_from(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn open_storage_with(cfg: &Config, postgres_url: Option<&str>) -> Result<Arc<dyn Storage>> {
     std::fs::create_dir_all(&cfg.runtime.data_dir)
         .with_context(|| format!("creating data dir {}", cfg.runtime.data_dir.display()))?;
+    if let Some(url) = postgres_url {
+        let storage = PostgresStorage::open(url, &cfg.agent.profile_id, &cfg.agent.name)
+            .map_err(|e| anyhow!("opening postgres storage (POSTGRES_URL): {e}"))?;
+        return Ok(Arc::new(storage) as Arc<dyn Storage>);
+    }
     let db_path = cfg.database_path();
     SqliteStorage::open(&db_path, &cfg.agent.profile_id, &cfg.agent.name)
         .map(|s| Arc::new(s) as Arc<dyn Storage>)
         .map_err(|e| anyhow!("opening database {}: {e}", db_path.display()))
+}
+
+fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
+    let raw = std::env::var("POSTGRES_URL").ok();
+    let url = postgres_url_from(raw.as_deref());
+    open_storage_with(cfg, url.as_deref())
 }
 
 /// Shared tool context: workspace jail + write policy from config (ADR-0007).
@@ -383,6 +416,7 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
         Command::Events { action } => cmd_events(config_path.as_deref(), action).await,
         Command::Collab { action } => cmd_collab(config_path.as_deref(), action),
         Command::Schedule { action } => cmd_schedule(config_path.as_deref(), action),
+        Command::Storage { action } => cmd_storage(config_path.as_deref(), action),
     }
 }
 
@@ -462,12 +496,17 @@ async fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
             cfg.provider.name, cfg.provider.model, cfg.provider.base_url
         );
     }
-    // Database (temp-open creates schema; use a probe via open)
+    // Database / storage backend (opens and migrates; Postgres fails fast if configured)
     match open_storage(&cfg) {
-        Ok(_) => println!(
-            "[PASS] database: {} opens and migrates",
-            cfg.database_path().display()
-        ),
+        Ok(storage) => {
+            let backend = storage.backend_name();
+            let detail = if backend == "sqlite" {
+                format!("{} opens and migrates", cfg.database_path().display())
+            } else {
+                "POSTGRES_URL connects and migrates".to_string()
+            };
+            println!("[PASS] database ({backend}): {detail}");
+        }
         Err(e) => check(false, "database", &format!("{e:#}"), &mut failures),
     }
     // Workspace
@@ -1294,6 +1333,27 @@ fn cmd_schedule(config_path: Option<&Path>, action: ScheduleAction) -> Result<()
     Ok(())
 }
 
+fn cmd_storage(config_path: Option<&Path>, action: StorageAction) -> Result<()> {
+    match action {
+        StorageAction::Migrate { sqlite } => {
+            let raw = std::env::var("POSTGRES_URL").ok();
+            let url = postgres_url_from(raw.as_deref())
+                .ok_or_else(|| anyhow!("POSTGRES_URL is not set"))?;
+            let cfg = load_config(config_path)?;
+            let path = sqlite.unwrap_or_else(|| cfg.database_path());
+            let report = migrate_sqlite_to_postgres(&path, &url).map_err(|e| anyhow!(e))?;
+            for entry in &report.tables {
+                println!(
+                    "{}: source={} inserted={} target={}",
+                    entry.table, entry.source, entry.inserted, entry.target
+                );
+            }
+            println!("migration complete");
+            Ok(())
+        }
+    }
+}
+
 /// Phase 11 scheduler: daemon-side tick that runs due interval jobs through
 /// the agent loop, each in its own `scheduled:<name>` session. The task is
 /// detached (process exit ends it); a job interrupted by shutdown simply
@@ -1334,4 +1394,48 @@ fn spawn_scheduler(storage: Arc<dyn Storage>, agent: Arc<AgentLoop>, profile_id:
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cfg() -> Config {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Config::default_for(
+            std::env::temp_dir().join(format!("erza-cli-storage-{}-{nanos}", std::process::id())),
+        )
+    }
+
+    #[test]
+    fn postgres_url_from_trims_and_ignores_empty() {
+        assert_eq!(postgres_url_from(None), None);
+        assert_eq!(postgres_url_from(Some("   ")), None);
+        assert_eq!(
+            postgres_url_from(Some(" postgres://localhost/erza ")).as_deref(),
+            Some("postgres://localhost/erza")
+        );
+    }
+
+    #[test]
+    fn storage_selection_uses_sqlite_without_postgres_url() {
+        let cfg = temp_cfg();
+        let storage = open_storage_with(&cfg, None).unwrap();
+        assert_eq!(storage.backend_name(), "sqlite");
+    }
+
+    #[test]
+    fn storage_selection_fails_fast_without_leaking_url_secret() {
+        let cfg = temp_cfg();
+        let err =
+            match open_storage_with(&cfg, Some("postgres://user:supersecret@127.0.0.1:1/erza")) {
+                Ok(_) => panic!("expected connection error"),
+                Err(e) => format!("{e:#}"),
+            };
+        assert!(err.contains("POSTGRES_URL"), "err: {err}");
+        assert!(!err.contains("supersecret"), "leaked secret: {err}");
+    }
 }

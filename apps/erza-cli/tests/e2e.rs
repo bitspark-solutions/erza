@@ -131,3 +131,18 @@ fn full_cli_vertical_slice() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn storage_migrate_requires_postgres_url() {
+    let out = erza()
+        .args(["storage", "migrate"])
+        .env_remove("POSTGRES_URL")
+        .output()
+        .expect("run erza");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("POSTGRES_URL is not set"),
+        "stderr:\n{stderr}"
+    );
+}
