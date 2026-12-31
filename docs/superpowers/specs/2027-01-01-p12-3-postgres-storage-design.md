@@ -149,21 +149,25 @@ command. Nothing in the daemon API, loopback bind, or token auth changes.
 ### 3. Postgres backend (`crates/erza-storage/src/postgres.rs`)
 
 - `PostgresStorage::open(database_url: &str, profile_id: &str, profile_name: &str)`
-  connects with the sync `postgres` crate (`NoTls`), with a bounded connect
-  timeout (e.g. 5 s, implemented with `postgres::Config::connect_timeout`),
+  starts a dedicated `erza-postgres` worker thread that owns the sync
+  `postgres::Client` (`NoTls`). The sync `postgres` client drives its own
+  Tokio runtime internally, so calling it directly from inside Erza's Tokio
+  runtime would panic; instead every `Storage` method sends a closure over an
+  `mpsc` channel to the worker and blocks for the reply, keeping the sync
+  trait while running Postgres calls off Tokio threads. `open` connects with
+  a bounded connect timeout (5 s, `postgres::Config::connect_timeout`),
   applies session timeouts (`statement_timeout = 30s`, `lock_timeout = 5s`),
-  applies the idempotent schema, seeds the profile with
-  `INSERT ... ON CONFLICT DO NOTHING`, and keeps the client in
-  `Mutex<Option<postgres::Client>>`.
-  Connection errors map to `StorageError::Postgres` without echoing the URL.
-- Runtime connection handling: every storage call goes through a small
-  `with_client` helper. If the held client is closed (`Client::is_closed()`,
-  e.g. after a server restart or rolling deploy), the helper reconnects once
-  using the stored URL before running the statement. A statement error is
-  returned to the caller and never auto-retried (non-idempotent writes stay
-  safe); the next call reconnects if the connection was lost. `statement_` and
-  `lock_timeout` bound waits so a hung/partitioned server cannot block a turn
-  indefinitely.
+  applies the idempotent schema, and seeds the profile with
+  `INSERT ... ON CONFLICT DO NOTHING`. Connection errors map to
+  `StorageError::Postgres` without echoing the URL.
+- Runtime connection handling: the worker holds `Option<postgres::Client>`
+  and reconnects before a statement when the client is absent or
+  `Client::is_closed()` (e.g. after a server restart or rolling deploy). If a
+  statement fails because the connection was lost, the error is returned to
+  the caller and the client is cleared so the next call reconnects; failed
+  statements are never auto-retried (non-idempotent writes stay safe).
+  `statement_` and `lock_timeout` bound waits so a hung/partitioned server
+  cannot block a turn indefinitely.
 - Schema (all timestamps stay `BIGINT` Unix seconds, matching existing
   structs and migrated SQLite values):
   - `schema_migrations(version INT PRIMARY KEY, applied_at BIGINT NOT NULL)`
@@ -322,8 +326,10 @@ command. Nothing in the daemon API, loopback bind, or token auth changes.
   `due_schedules` + `mark_schedule_ran`) so two replicas cannot run the same
   job twice; a crash between claim and run skips one interval.
 - **Runtime Postgres failures are bounded and reconnect lazily**: connect
-  timeout, statement/lock timeouts, reconnect only when the client is closed
-  before a new statement; failed statements are not retried.
+  timeout, statement/lock timeouts, reconnect only when the client is absent
+  or closed before a new statement; failed statements are not retried. The
+  sync client runs on a dedicated worker thread because `postgres` drives its
+  own Tokio runtime and cannot be called from inside the daemon's runtime.
 - **Fail-fast backend selection**: set `POSTGRES_URL` means Postgres is
   required; unset means SQLite. No silent fallback.
 - **Plain TCP only** for Postgres in P12.3 (no TLS connector dependency);
