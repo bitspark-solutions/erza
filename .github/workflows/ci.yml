@@ -8,6 +8,20 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: erza
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: erza
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,6 +34,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test (unit + e2e, mock provider, no network secrets)
         run: cargo test --workspace
+      - name: Test (Postgres storage integration)
+        env:
+          POSTGRES_URL: postgres://postgres:erza@localhost:5432/erza
+        run: cargo test -p erza-storage --test postgres -- --test-threads=1
       - name: Build release
         run: cargo build --release --workspace
 
