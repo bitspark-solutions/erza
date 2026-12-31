@@ -4,6 +4,7 @@
 pub mod db;
 pub mod memory;
 pub mod outbox;
+pub mod postgres;
 pub mod schedules;
 pub mod sessions;
 pub mod storage;
@@ -11,6 +12,7 @@ pub mod storage;
 pub use db::{SqliteStorage, StorageError};
 pub use memory::MemoryItem;
 pub use outbox::OutboxEvent;
+pub use postgres::PostgresStorage;
 pub use schedules::ScheduledJob;
 pub use sessions::SessionMeta;
 pub use storage::Storage;

@@ -5,6 +5,8 @@ use std::sync::Mutex;
 pub enum StorageError {
     #[error("storage error: {0}")]
     Rusqlite(String),
+    #[error("postgres error: {0}")]
+    Postgres(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("not found: {0}")]
