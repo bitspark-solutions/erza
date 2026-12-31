@@ -16,3 +16,5 @@ keys.txt
 *.log
 data/
 workspace/data/
+output.txt
+output2.txt

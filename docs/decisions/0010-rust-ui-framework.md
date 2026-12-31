@@ -70,7 +70,8 @@ remains the daemon's existing mock configuration for offline development.
   reassess Dioxus/Leptos/Yew.
 - UI history is limited to the daemon's current API: this harness displays
   the latest run result and session metadata, not the full persisted message
-  transcript. A transcript endpoint is follow-up work if the product UI
-  needs it.
+  transcript. The transcript endpoint (`GET /sessions/{id}/messages`) and
+  `session_in_profile(profile_id, session_id)` are now shipped (commit 32964b3);
+  previously recorded only as follow‑up work if the product UI needs it.
 - `ui/` remains the standalone animation placeholder; the actual daemon
   console lives in `apps/erza-ui`.
