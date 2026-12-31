@@ -32,11 +32,27 @@ struct RunRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct RunResponse {
     session_id: String,
-    final_text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct MessageItem {
+    role: String,
+    content: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesResponse {
+    messages: Vec<MessageItem>,
 }
 
 enum Command {
     Refresh,
+    LoadMessages {
+        session_id: String,
+    },
     Run {
         session_id: Option<String>,
         prompt: String,
@@ -45,6 +61,10 @@ enum Command {
 
 enum Event {
     Sessions(Result<Vec<Session>, String>),
+    Messages {
+        session_id: String,
+        result: Result<Vec<MessageItem>, String>,
+    },
     Run(Result<RunResponse, String>),
 }
 
@@ -54,7 +74,10 @@ struct ErzaUi {
     sessions: Vec<Session>,
     selected_session: Option<String>,
     prompt: String,
-    last_reply: String,
+    transcript: Vec<MessageItem>,
+    transcript_session: Option<String>,
+    transcript_loading: bool,
+    transcript_error: Option<String>,
     status: String,
     busy: bool,
     next_refresh: Instant,
@@ -73,7 +96,10 @@ impl ErzaUi {
             sessions: Vec::new(),
             selected_session: None,
             prompt: String::new(),
-            last_reply: String::new(),
+            transcript: Vec::new(),
+            transcript_session: None,
+            transcript_loading: false,
+            transcript_error: None,
             status: "Connecting to Erza daemon…".into(),
             busy: false,
             next_refresh: Instant::now() + Duration::from_secs(10),
@@ -108,6 +134,10 @@ impl ErzaUi {
                         .is_some_and(|selected| !self.sessions.iter().any(|s| &s.id == selected))
                     {
                         self.selected_session = None;
+                        self.transcript = Vec::new();
+                        self.transcript_session = None;
+                        self.transcript_loading = false;
+                        self.transcript_error = None;
                     }
                     if !self.busy {
                         self.status = format!("{} session(s)", self.sessions.len());
@@ -119,16 +149,40 @@ impl ErzaUi {
                     }
                 }
                 Ok(Event::Run(Ok(result))) => {
-                    self.selected_session = Some(result.session_id);
-                    self.last_reply = result.final_text;
+                    self.selected_session = Some(result.session_id.clone());
                     self.prompt.clear();
                     self.busy = false;
-                    self.status = "Run completed".into();
+                    // kick off transcript load for this new session
+                    self.transcript_session = Some(result.session_id.clone());
+                    self.transcript = Vec::new();
+                    self.transcript_loading = true;
+                    self.transcript_error = None;
+                    let _ = self.commands.send(Command::LoadMessages {
+                        session_id: result.session_id.clone(),
+                    });
                     let _ = self.commands.send(Command::Refresh);
                 }
                 Ok(Event::Run(Err(error))) => {
                     self.busy = false;
                     self.status = error;
+                    self.transcript_session = None;
+                    self.transcript = Vec::new();
+                }
+                Ok(Event::Messages { session_id, result }) => {
+                    // only apply transcript if it matches the currently selected session
+                    if Some(session_id.as_str()) == self.transcript_session.as_deref() {
+                        match result {
+                            Ok(msgs) => {
+                                self.transcript = msgs;
+                                self.transcript_loading = false;
+                                self.transcript_error = None;
+                            }
+                            Err(e) => {
+                                self.transcript_error = Some(e);
+                                self.transcript_loading = false;
+                            }
+                        }
+                    }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -165,7 +219,10 @@ impl eframe::App for ErzaUi {
                 });
                 if ui.button("＋ New session").clicked() {
                     self.selected_session = None;
-                    self.last_reply.clear();
+                    self.transcript = Vec::new();
+                    self.transcript_session = None;
+                    self.transcript_loading = false;
+                    self.transcript_error = None;
                 }
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -177,7 +234,13 @@ impl eframe::App for ErzaUi {
                         );
                         if ui.selectable_label(selected, label).clicked() {
                             self.selected_session = Some(session.id.clone());
-                            self.last_reply.clear();
+                            self.transcript = Vec::new();
+                            self.transcript_session = Some(session.id.clone());
+                            self.transcript_loading = true;
+                            self.transcript_error = None;
+                            let _ = self.commands.send(Command::LoadMessages {
+                                session_id: session.id.clone(),
+                            });
                         }
                     }
                     if self.sessions.is_empty() {
@@ -202,10 +265,65 @@ impl eframe::App for ErzaUi {
                     .auto_shrink([false, false])
                     .max_height(ui.available_height() - 150.0)
                     .show(ui, |ui| {
-                        if self.last_reply.is_empty() {
-                            ui.weak("Select a session or write a prompt below.");
+                        if self.transcript_loading {
+                            ui.weak("Loading transcript…");
+                        } else if let Some(ref err) = self.transcript_error {
+                            ui.label(format!("Error loading transcript: {err}"));
+                        } else if self.transcript.is_empty() {
+                            if self.selected_session.is_none() {
+                                ui.weak("New session. Send a prompt to create one.");
+                            } else {
+                                ui.weak("No messages in this session yet.");
+                            }
                         } else {
-                            ui.label(&self.last_reply);
+                            for msg in &self.transcript {
+                                let role = &msg.role;
+                                // Role header with simple color hint
+                                let (role_color, _text_color) = match role.as_str() {
+                                    "user" => (
+                                        egui::Color32::from_rgb(100, 149, 237),
+                                        egui::Color32::WHITE,
+                                    ),
+                                    "assistant" => (
+                                        egui::Color32::from_rgb(80, 200, 120),
+                                        egui::Color32::WHITE,
+                                    ),
+                                    "tool" => (
+                                        egui::Color32::from_rgb(220, 160, 60),
+                                        egui::Color32::WHITE,
+                                    ),
+                                    "system" => (
+                                        egui::Color32::from_rgb(180, 180, 180),
+                                        egui::Color32::BLACK,
+                                    ),
+                                    _ => (egui::Color32::GRAY, egui::Color32::WHITE),
+                                };
+                                ui.group(|ui| {
+                                    // Role badge, with tool name for tool messages
+                                    let role_text = if role == "tool" {
+                                        if let Some(name) = &msg.name {
+                                            format!("tool {name}:")
+                                        } else {
+                                            "tool:".to_string()
+                                        }
+                                    } else {
+                                        format!("{role}:")
+                                    };
+                                    ui.colored_label(role_color, role_text);
+                                    // Content
+                                    if let Some(content) = &msg.content {
+                                        if !content.is_empty() {
+                                            ui.label(content);
+                                        }
+                                    }
+                                    // Tool calls (assistant requests)
+                                    if !msg.tool_calls.is_empty() {
+                                        let names: String = msg.tool_calls.join(", ");
+                                        ui.label(format!("[tool call] {names}"));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
                         }
                     });
                 ui.separator();
@@ -273,6 +391,15 @@ fn spawn_daemon_worker(
                     ));
                     let _ = events.send(Event::Run(result));
                 }
+                Command::LoadMessages { session_id } => {
+                    let result = runtime.block_on(fetch_messages(
+                        &client,
+                        &daemon_url,
+                        token.as_deref(),
+                        &session_id,
+                    ));
+                    let _ = events.send(Event::Messages { session_id, result });
+                }
             }
         }
     });
@@ -319,6 +446,31 @@ async fn run_prompt(
         .json::<RunResponse>()
         .await
         .map_err(|error| format!("Invalid run response: {error}"))
+}
+
+async fn fetch_messages(
+    client: &reqwest::Client,
+    daemon_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+) -> Result<Vec<MessageItem>, String> {
+    let response = authorized(
+        client.get(format!(
+            "{}/sessions/{}/messages",
+            daemon_url.trim_end_matches('/'),
+            session_id
+        )),
+        token,
+    )
+    .send()
+    .await
+    .map_err(|error| format!("Could not reach daemon: {error}"))?;
+    let response = checked_response(response).await?;
+    let body = response
+        .json::<MessagesResponse>()
+        .await
+        .map_err(|error| format!("Invalid messages response: {error}"))?;
+    Ok(body.messages)
 }
 
 fn authorized(request: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {

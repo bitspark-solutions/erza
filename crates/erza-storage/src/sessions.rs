@@ -78,6 +78,19 @@ impl Storage {
         Ok(n > 0)
     }
 
+    /// Profile-scoped existence check. `session_exists` is intentionally not
+    /// profile-scoped (it only filters by id); this one guarantees isolation by
+    /// requiring both id and profile_id to match.
+    pub fn session_in_profile(&self, profile_id: &str, session_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1 AND profile_id = ?2",
+            rusqlite::params![session_id, profile_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Append one message, assigning the next sequence number. Returns seq.
     pub fn append_message(&self, session_id: &str, msg: &Message) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
@@ -210,6 +223,22 @@ mod tests {
         let msgs = s2.load_messages(&sid).unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[1].content.as_deref(), Some("hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_in_profile_is_profile_scoped() {
+        let dir = std::env::temp_dir().join(format!("erza-storage-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let sid = {
+            let s = Storage::open(&db, "profile-a", "A").unwrap();
+            s.create_session("profile-a", "t").unwrap()
+        };
+        let s = Storage::open(&db, "profile-a", "A").unwrap();
+        assert!(s.session_in_profile("profile-a", &sid).unwrap());
+        assert!(!s.session_in_profile("profile-b", &sid).unwrap());
+        assert!(!s.session_in_profile("profile-a", "unknown").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

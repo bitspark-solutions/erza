@@ -111,6 +111,61 @@ fn daemon_health_auth_and_run() {
         "GET /sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nx-erza-token: test-token-123\r\nConnection: close\r\n\r\n",
     );
     assert!(resp.contains("hello daemon"), "sessions resp:\n{resp}");
+    let id = {
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let sessions: serde_json::Value = serde_json::from_str(body).unwrap();
+        sessions["sessions"][0]["id"].as_str().unwrap().to_string()
+    };
+
+    // /sessions/{id}/messages without token -> 401.
+    let resp = http(
+        port,
+        &format!(
+            "GET /sessions/{id}/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        ),
+    );
+    assert!(resp.contains("401"), "messages unauth resp:\n{resp}");
+
+    // /sessions/{id}/messages with token -> 200, messages in order: user then assistant.
+    let resp = http(
+        port,
+        &format!(
+            "GET /sessions/{id}/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-erza-token: test-token-123\r\nConnection: close\r\n\r\n",
+        ),
+    );
+    assert!(resp.contains("200"), "messages resp:\n{resp}");
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let msgs: serde_json::Value = serde_json::from_str(body).unwrap();
+    let arr = msgs["messages"].as_array().unwrap();
+    assert!(
+        arr.len() >= 2,
+        "expected user + assistant messages:\n{body}"
+    );
+    assert!(
+        arr.iter().any(|m| m["role"].as_str() == Some("user")),
+        "missing user message"
+    );
+    assert!(
+        arr.iter().any(|m| m["role"].as_str() == Some("assistant")),
+        "missing assistant message"
+    );
+    let mut ordered = false;
+    let mut seen_user = false;
+    for m in arr {
+        match m["role"].as_str() {
+            Some("user") => seen_user = true,
+            Some("assistant") if seen_user => ordered = true,
+            _ => {}
+        }
+    }
+    assert!(ordered, "messages not in user->assistant order:\n{body}");
+
+    // /sessions/{id}/messages for unknown session -> 404.
+    let resp = http(
+        port,
+        "GET /sessions/unknown-session-id/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-erza-token: test-token-123\r\nConnection: close\r\n\r\n",
+    );
+    assert!(resp.contains("404"), "unknown session resp:\n{resp}");
 
     // Phase 9 hardening: prompt over daemon_max_prompt_chars (20_000) -> 413.
     let big_prompt = "a".repeat(20_001);

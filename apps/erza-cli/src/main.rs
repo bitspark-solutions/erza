@@ -765,6 +765,53 @@ async fn list_sessions_handler(
     }
 }
 
+/// Transcript for one session: display-safe fields only (role, content, tool
+/// name, tool-call names). Returns 404 unless the session belongs to the
+/// active profile — `session_exists` is not profile-scoped.
+async fn get_messages_handler(
+    axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    if !is_authorized(&s, &headers) {
+        return json_err(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing x-erza-token",
+        );
+    }
+    match s
+        .storage
+        .session_in_profile(&s.cfg.agent.profile_id, &session_id)
+    {
+        Ok(true) => {}
+        Ok(false) => return json_err(axum::http::StatusCode::NOT_FOUND, "session not found"),
+        Err(e) => {
+            return json_err(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                &e.to_string(),
+            )
+        }
+    }
+    match s.storage.load_messages(&session_id) {
+        Ok(msgs) => (
+            axum::http::StatusCode::OK,
+            axum::response::Json(serde_json::json!({
+                "session_id": session_id,
+                "messages": msgs.iter().map(|m| serde_json::json!({
+                    "role": m.role.as_str(),
+                    "content": m.content.clone(),
+                    "name": m.name.clone(),
+                    "tool_calls": m.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })),
+        ),
+        Err(e) => json_err(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ),
+    }
+}
+
 async fn run_prompt_handler(
     axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
     headers: axum::http::HeaderMap,
@@ -922,6 +969,10 @@ async fn cmd_daemon(
     let app = axum::Router::new()
         .route("/health", axum::routing::get(health))
         .route("/sessions", axum::routing::get(list_sessions_handler))
+        .route(
+            "/sessions/{id}/messages",
+            axum::routing::get(get_messages_handler),
+        )
         .route("/run", axum::routing::post(run_prompt_handler))
         // Phase 9 hardening: body-size ceiling + access logging.
         .layer(axum::extract::DefaultBodyLimit::max(
