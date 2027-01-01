@@ -305,7 +305,11 @@ fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
 /// daemon rejects this mode at startup (`validate_daemon_approval`), and in
 /// `chat` mode stdin is the conversation loop, so prompting is opt-in only.
 fn tool_context(cfg: &Config) -> ToolContext {
-    let base = ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools);
+    let base = ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools)
+        .with_tool_policy(
+            cfg.runtime.allowed_tools.clone(),
+            cfg.runtime.denied_tools.clone(),
+        );
     if cfg.runtime.approval_mode == "prompt" && !cfg.runtime.allow_write_tools {
         base.with_approver(Arc::new(|tool: &str, summary: &str| {
             eprintln!(
@@ -1810,6 +1814,21 @@ mod tests {
             sqlite.contains(&cfg.database_path().display().to_string()),
             "sqlite: {sqlite}"
         );
+    }
+
+    #[test]
+    fn tool_context_applies_profile_tool_policy() {
+        let mut cfg = temp_cfg();
+        cfg.runtime.allow_write_tools = true;
+        cfg.runtime.allowed_tools = vec!["read_file".into(), "list_directory".into()];
+        cfg.runtime.denied_tools = vec!["read_file".into()];
+        let reg = default_registry();
+        let names: Vec<String> = reg
+            .model_definitions(&tool_context(&cfg))
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, vec!["list_directory"]);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use erza_core::redact::redact_secrets;
 use erza_llm::ModelToolDef;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +25,8 @@ pub struct ToolContext {
     pub workspace: PathBuf,
     pub allow_write: bool,
     pub approver: Option<Approver>,
+    allowed_tools: Option<HashSet<String>>,
+    denied_tools: HashSet<String>,
 }
 
 impl Clone for ToolContext {
@@ -33,6 +35,8 @@ impl Clone for ToolContext {
             workspace: self.workspace.clone(),
             allow_write: self.allow_write,
             approver: self.approver.clone(),
+            allowed_tools: self.allowed_tools.clone(),
+            denied_tools: self.denied_tools.clone(),
         }
     }
 }
@@ -43,6 +47,8 @@ impl std::fmt::Debug for ToolContext {
             .field("workspace", &self.workspace)
             .field("allow_write", &self.allow_write)
             .field("approver_present", &self.approver.is_some())
+            .field("allowed_tools", &self.allowed_tools)
+            .field("denied_tools", &self.denied_tools)
             .finish()
     }
 }
@@ -53,10 +59,23 @@ impl ToolContext {
             workspace,
             allow_write,
             approver: None,
+            allowed_tools: None,
+            denied_tools: HashSet::new(),
         }
     }
     pub fn with_approver(mut self, approver: Approver) -> Self {
         self.approver = Some(approver);
+        self
+    }
+    /// Per-profile tool policy: a non-empty `allowed` list is an allowlist
+    /// (only those tools may be offered/executed); `denied` always wins.
+    pub fn with_tool_policy(mut self, allowed: Vec<String>, denied: Vec<String>) -> Self {
+        self.allowed_tools = if allowed.is_empty() {
+            None
+        } else {
+            Some(allowed.into_iter().collect())
+        };
+        self.denied_tools = denied.into_iter().collect();
         self
     }
     /// Whether the tool may be *offered* to the model. Actual Write execution
@@ -66,6 +85,27 @@ impl ToolContext {
     }
     pub fn can_execute_without_approval(&self, required: Permission) -> bool {
         required == Permission::Read || self.allow_write
+    }
+    /// Reason the per-profile tool policy rejects `name`, if any. `denied_tools`
+    /// always wins over `allowed_tools`; an empty allowlist permits all tools
+    /// (subject to permission checks).
+    pub fn tool_policy_denial(&self, name: &str) -> Option<String> {
+        if self.denied_tools.contains(name) {
+            return Some(format!(
+                "tool '{name}' is denied by this profile's denied_tools policy"
+            ));
+        }
+        if let Some(allowed) = &self.allowed_tools {
+            if !allowed.contains(name) {
+                return Some(format!(
+                    "tool '{name}' is not in this profile's allowed_tools policy"
+                ));
+            }
+        }
+        None
+    }
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.tool_policy_denial(name).is_none()
     }
 }
 
@@ -138,7 +178,7 @@ impl ToolRegistry {
         let mut defs: Vec<ModelToolDef> = self
             .tools
             .values()
-            .filter(|t| ctx.permits(t.required_permission()))
+            .filter(|t| ctx.allows_tool(t.name()) && ctx.permits(t.required_permission()))
             .map(|t| ModelToolDef {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
@@ -155,6 +195,9 @@ impl ToolRegistry {
         let Some(tool) = self.tools.get(name) else {
             return ToolOutput::error(format!("unknown tool: {name}"));
         };
+        if let Some(reason) = ctx.tool_policy_denial(name) {
+            return ToolOutput::error(format!("permission denied: {reason}"));
+        }
         if !ctx.permits(tool.required_permission()) {
             return ToolOutput::error(format!(
                 "permission denied: tool '{name}' requires {:?} permission, which is disabled in this profile (set allow_write_tools=true or approval_mode=\"prompt\")",
@@ -229,6 +272,94 @@ mod tests {
             .await;
         assert!(!out.is_error, "{}", out.content);
         assert!(dir.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_workspace(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "erza-tool-policy-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "policy-marker").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn allowlist_filters_model_tools_and_denies_unlisted_at_dispatch() {
+        let dir = temp_workspace("allow");
+        let reg = crate::builtin::default_registry();
+        let ctx = ToolContext::new(dir.clone(), true)
+            .with_tool_policy(vec!["list_directory".into(), "read_file".into()], vec![]);
+
+        let names: Vec<String> = reg
+            .model_definitions(&ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, vec!["list_directory", "read_file"]);
+
+        let allowed = reg
+            .dispatch("read_file", &json!({"path": "note.txt"}), &ctx)
+            .await;
+        assert!(!allowed.is_error, "{}", allowed.content);
+        assert!(allowed.content.contains("policy-marker"));
+
+        let denied = reg
+            .dispatch("search_files", &json!({"query": "policy"}), &ctx)
+            .await;
+        assert!(denied.is_error, "expected denial, got: {}", denied.content);
+        assert!(
+            denied.content.contains("allowed_tools"),
+            "error should name the allowlist: {}",
+            denied.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn denylist_wins_over_allowlist() {
+        let dir = temp_workspace("deny");
+        let reg = crate::builtin::default_registry();
+        let ctx = ToolContext::new(dir.clone(), true).with_tool_policy(
+            vec!["list_directory".into(), "read_file".into()],
+            vec!["read_file".into()],
+        );
+
+        let names: Vec<String> = reg
+            .model_definitions(&ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, vec!["list_directory"]);
+
+        let denied = reg
+            .dispatch("read_file", &json!({"path": "note.txt"}), &ctx)
+            .await;
+        assert!(denied.is_error, "expected denial, got: {}", denied.content);
+        assert!(
+            denied.content.contains("denied_tools"),
+            "error should name the denylist: {}",
+            denied.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_tool_policy_permits_all_tools() {
+        let dir = temp_workspace("empty");
+        let reg = crate::builtin::default_registry();
+        let ctx = ToolContext::new(dir.clone(), true).with_tool_policy(vec![], vec![]);
+        assert_eq!(reg.model_definitions(&ctx).len(), reg.len());
+        let out = reg
+            .dispatch("search_files", &json!({"query": "policy"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("policy-marker"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

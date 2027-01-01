@@ -28,6 +28,10 @@ Security is foundational (spec §7.9), not bolted on. Milestone 1 posture:
   outright, read and write (tested).
 - Write permission is opt-in (`allow_write_tools=false` by default): write
   tools are then both unadvertised to the model and denied at dispatch (tested).
+- Per-profile tool policy: `runtime.allowed_tools` (non-empty = allowlist) and
+  `runtime.denied_tools` (always wins over the allowlist) are enforced both when
+  advertising tools to the model and at dispatch; unlisted/denied calls return a
+  tool-error and never execute (tested).
 - Tool outputs are capped (read 256 KiB, search 50 hits) and redacted.
 - Shell (`run_command`) is argv-only — no shell interpolation, metacharacters
   or paths in argv[0] — with workspace cwd jail, allowlisted environment,
@@ -74,8 +78,7 @@ labelled as memory content, not user turns.
 - Richer approval channels for the daemon (Phase 9): no interactive or remote
   approval flow exists yet; daemon profiles support `deny` or pre-approved
   writes only.
-- Per-tool allowlists per profile and a dedicated audit-log table/retention
-  beyond the current tool-call rows.
+- A dedicated audit-log table/retention beyond the current tool-call rows.
 - OS-level sandboxing for the daemon user (beyond the workspace path jail,
   argv-only shell, environment allowlist, and resource limits).
 - Cancellation is cooperative: an in-flight tool execution is not pre-empted

@@ -25,6 +25,17 @@ they never crash the runtime.
 Write tools are hidden from the model and denied at dispatch unless
 `runtime.allow_write_tools=true`. Default generated config: **false**.
 
+## Per-profile tool policy (Phase 7)
+
+`runtime.allowed_tools` and `runtime.denied_tools` in `config.toml` restrict
+which tools the profile may use. An empty `allowed_tools` list means all tools
+permitted by the permission policy are available; a non-empty list is an
+allowlist. `denied_tools` always wins over `allowed_tools`. The policy is
+enforced in both `model_definitions` (unlisted/denied tools are not advertised)
+and `dispatch` (a direct call returns a tool-error naming `allowed_tools` or
+`denied_tools` and never executes). Entries are validated as non-empty tool
+names without surrounding whitespace.
+
 ## Path jail
 
 Every path resolves against the canonical workspace root. Existing paths are

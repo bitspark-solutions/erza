@@ -24,6 +24,10 @@ workspace = "/var/lib/erza/workspace"
 max_turns = 12
 max_tool_calls_per_turn = 16
 allow_write_tools = false          # keep false until approvals are configured
+# Per-profile tool policy (optional). Empty allowed_tools = all tools allowed
+# by the permission policy; denied_tools always wins over allowed_tools.
+# allowed_tools = ["read_file", "list_directory", "search_files"]
+# denied_tools = ["run_command"]
 context_token_budget = 24000
 
 [logging]
