@@ -55,5 +55,7 @@ A private draft page on the connected Notion MCP workspace mirrors these
 files ("Erza — Worklogs":
 https://app.notion.com/p/447e76c53fd381bb89cffd8651fcf938?pvs=204).
 
-The local `worklogs/` folder remains the source of truth; future entries
-should also be appended to the Notion page.
+The local `worklogs/` folder remains the source of truth. For each file in
+`worklogs/` (README.md and each entry), create one child page under the
+"Erza - Worklogs" page, titled with the file name, with the file content
+as the page content.
