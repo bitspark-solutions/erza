@@ -1,8 +1,9 @@
 # Collaboration protocol (Phase 10, local-first)
 
-Erza coordinates; Sana implements (later phases). Until VPS/endpoint access
-exists, the integration is built and tested locally end-to-end — only the
-live activation (resources) is parked.
+Erza coordinates; Sana implements (later phases). Only the local-first pieces
+(outbox events + dispatch transport, interaction planners, CLI dry-run) are
+implemented. The request send path to Sana/ClickUp/GitHub is not implemented
+yet, so live activation needs code in addition to endpoints/tokens.
 
 ## Outbox events (SQLite, ADR-0006 event seam)
 
@@ -37,5 +38,7 @@ shape payloads — core stays network-free:
 `erza collab plan <sana|clickup|github> <title> [--description ...]
 [--criterion ...]` prints the planned request with `planned_not_sent: true`.
 Config lives under `[collab]` in `config.toml`: endpoints + token *env-var
-names* + `dry_run` (default true). Nothing is sent while endpoints/tokens
-are unconfigured — by design, until resources exist.
+names* + `dry_run` (default true). `dry_run` and endpoints/tokens are only
+validated/printed today; there is no live send path for these planner
+payloads, even with `dry_run = false` and credentials set. Outbox dispatch
+(`erza events dispatch`) is the only transport that actually sends events.

@@ -1,5 +1,17 @@
 # VPS k3s staging overlay apply Implementation Plan
 
+> **Status (2027-01-01 truth-up):** Repo manifests are ready and render with a
+> pinned image (`kubectl kustomize deploy/k8s/overlays/staging` shows
+> `ghcr.io/bitspark-solutions/erza:bf9166d37d8a1fe87dc96640dd2de1eca422ec28`,
+> not `:placeholder`). The earlier worklog
+> `worklogs/2027-01-01_000000_p12-2-vps-apply.md` recorded an apply/rollout/
+> health check, but the committed overlay then rendered the non-existent
+> `:placeholder` image, these task checkboxes remain unchecked, and no
+> reproducible cluster evidence is stored — treat that apply as **unverified**.
+> All tasks below remain **pending** until re-run against the VPS k3s cluster
+> with owner cluster access and a confirmed/pinned image tag (update `newTag`
+> to the desired CI-pushed main commit sha if newer than the pinned one).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Create the `erza-daemon-token` Secret in namespace `erza-staging`, apply the staging Kustomize overlay, and verify the daemon health‑check via exec `curl` inside the pod.
@@ -40,6 +52,9 @@
 - Produces: Deployment `erza-api`, PVC `erza-data`, PDB in namespace `erza-staging`
 
 **Steps:**
+- [ ] **Step 0:** Confirm the rendered image is a real CI-published tag (not
+  `ghcr.io/bitspark-solutions/erza:placeholder`):
+  `kubectl kustomize deploy/k8s/overlays/staging | Select-String 'image:'`.
 - [ ] **Step 1:** Run PowerShell command `kubectl apply -k deploy/k8s/overlays/staging`.
 - [ ] **Step 2:** Wait for rollout: `kubectl -n erza-staging rollout status deployment/erza-api`.
 - [ ] **Step 3:** Confirm 1/1 replicas Ready.

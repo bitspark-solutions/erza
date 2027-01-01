@@ -1,6 +1,6 @@
 # Erza scale-out plan — Kubernetes + Tilt + Temporal (+ Kafka, Qdrant, Mem0, Graphify)
 
-Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21); P12.1 dev loop done (2026-12-31).**
+Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21); P12.1 daemon-only dev loop done (2026-12-31); P12.2 manifests/pinned-image render ready but cluster apply pending/unverified; P12.3 storage layer done, cluster rollout pending; P12.4 Go worker fixed, tested, CI-wired, and locally verified (2027-01-01); P12.5–P12.9 not started.**
 This plan supersedes the "defer until trigger" posture of ADR-0006 in one
 respect: the owner has now explicitly directed adoption of Temporal,
 Kafka, Qdrant, Mem0, and Graphify as part of scaling Erza out. Adoption
@@ -64,15 +64,74 @@ publish ports; reach the daemon with
 the daemon) is deferred to P12.2, per plan §5 ("Before kind
 parity, a `docker-compose.yml` brings up just ...").
 
-## P12.4 status (2027-01-01)
+### P12.2 status (2027-01-01; manifests ready, cluster apply pending/unverified)
 
-Done: `deploy/temporal` docker compose stack with Temporal server + PostgreSQL + Temporal UI, and Go bridge worker (chat-task-queue) defining `ChatWorkflow` with a signal pattern (`NewSignalChannel` + `selector` with timeout). The activity `RunTurn` calls Erza's daemon API (`POST /run`) over loopback via `host.docker.internal`. The SDK decision recorded as **ADR-0009**: Option B (Go bridge worker) demonstrated working; Option A (native Rust SDK inside Erza binary) pending measurement of SDK maturity.
+Done in repo: Kustomize base (`deploy/k8s/base`) and overlays
+(`deploy/k8s/overlays/{dev,staging,prod}`). Base keeps an intentional
+`:placeholder` image; each overlay now overrides it — dev → `erza:dev`,
+staging/prod → `ghcr.io/bitspark-solutions/erza:bf9166d37d8a1fe87dc96640dd2de1eca422ec28`
+(the main-commit tag convention from CI's P12.0 image job; confirm this tag
+exists in GHCR before applying). Verified locally with
+`kubectl kustomize deploy/k8s/overlays/{dev,staging,prod}`: no rendered
+overlay contains `:placeholder`; staging renders namespace `erza-staging`,
+1 replica, `Recreate`, SQLite PVC, exec/curl probes, and PDB. CI now runs the
+same render check and rejects `:placeholder`.
+
+**Unverified / pending:** the earlier worklog
+`worklogs/2027-01-01_000000_p12-2-vps-apply.md` claims a VPS k3s apply,
+rollout, and `/health` check, but the committed staging overlay at that time
+still rendered the non-existent `:placeholder` image, the plan
+`docs/superpowers/plans/2027-01-01-vps-k3s-staging-apply.md` checkboxes are
+unchecked, and no reproducible cluster evidence is stored. Treat that apply as
+**unverified**; re-run the plan against the VPS cluster (with the pinned image,
+or update `newTag` to the desired main commit sha) before marking P12.2 done.
+No cluster access is available in this session.
+
+### P12.4 status (2027-01-01; fixed, tested, CI-wired, locally verified)
+
+The initial spike files did not compile (missing `workflows` import, undefined
+`ApproveSignal`, `context`/`StartWorkflowOptions` mistakes, `GetWorkflow`
+instead of `QueryWorkflow`, Dockerfile missing the CLI binaries). Repaired:
+- `deploy/temporal/go-worker/` now builds all four binaries (`worker`, `start`,
+  `signal`, `query`); `start` uses workflow ID `chat-{session_id}` and passes
+  `workflows.ChatWorkflowInput`; `signal` sends `UserMessage{prompt, turn_seq}`
+  or `Cancel` (with `--prompt`/`--turn-seq` validated); `query` uses
+  `QueryWorkflow` for `Status`/`LastResult`.
+- Added Temporal test-suite coverage for ChatWorkflow (signal → run → query,
+  duplicate turn ignored, failed-turn retry does not advance `turn_seq`) and
+  activity HTTP mapping/error tests (`workflows/workflows_test.go`,
+  `activities/activities_test.go`).
+- CI `go-worker` job runs `gofmt`, `go vet`, `go test`, `go build`, and the
+  Docker image build.
+- Updated `deploy/temporal/README.md` with the real CLI flags/cancel/test
+  commands and known limits.
+
+**Verification evidence (local, 2027-01-01):** Go 1.22 container
+(`golang:1.22-alpine`) `go build ./...` / `go test ./...` passed; host Go
+`go vet ./...` / `go test ./...` passed; Dockerfile build could not run in
+this environment because the Docker daemon's registry proxy was unreachable,
+so the same static Linux binaries were executed in an equivalent
+`alpine:3.20` image with `ca-certificates`. Against Temporal auto-setup
+1.26.2 + PostgreSQL 16 + Erza daemon (`ERZA_PROVIDER_NAME=mock`,
+`ERZA_DAEMON_TOKEN=dev-token`, session `9ce01274-…`):
+start `chat-9ce01274-…`; signal `UserMessage` turn 1 → `Status` waiting,
+turns=1, `LastResult="echo: hi from temporal"`; daemon transcript/usage
+updated; `docker restart` worker → state intact; turn 2 → turns=2,
+`LastResult="echo: second turn after restart"`; duplicate turn 2 ignored
+(turns stays 2); `Cancel` → status `cancelled`. Because this host's Docker
+bridge networking cannot route between new containers, verification used
+host-network containers; `docker compose config` rendered valid, but the
+committed compose inter-container path was not verified end-to-end here.
+
+**Residuals before P12.5:** daemon `POST /run` has no `turn_seq` idempotency
+(an activity retry after a mid-turn crash can double-append a message);
+ChatWorkflow has no continue-as-new history bound; normal-Docker compose e2e
+remains to be run in CI/another host. Option A (native Rust SDK) remains
+pending per ADR-0009.
 
 **Artifacts:**
 - `deploy/temporal/docker-compose.yml` — Temporal + Postgres + UI (pattern from temporal-pipeline).
-- `deploy/temporal/go-worker/` — Go module using `go.temporal.io/sdk`, `workflows/workflows.go` with `ChatWorkflow`, `activities/activities.go` with `RunTurn` activity, `cmd/worker/` worker entrypoint, `cmd/start/` CLI, `cmd/signal/` CLI, `cmd/query/` CLI, `internal/config/config.go`.
-- Temporal compose verified: `docker compose up -d` starts services; `curl http://localhost:8080` shows UI; workflow start, signal, and query test via CLI tools.
-- Erza daemon on host loopback (127.0.0.1:4319) running with `ERZA_PROVIDER_NAME=mock` and `ERZA_DAEMON_TOKEN=dev-token`.
+- `deploy/temporal/go-worker/` — Go module using `go.temporal.io/sdk`, `workflows/` + tests, `activities/` + tests, `cmd/{worker,start,signal,query}`, `internal/config/config.go`.
 
 
 **Goal:** Erza evolves from one binary + SQLite on one VPS into a
@@ -278,9 +337,9 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 |---|---|---|
 | P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21); VPS container redeploy via `scripts/deploy-docker.sh` (2026-12-22) |
 | P12.1 | Tilt + kind local dev loop | `tilt up` → dev loop: `Tiltfile` + `docker-compose.yml` overlay, daemon only (loopback bind + token auth preserved; access via `docker exec`) — ✅ done (2026-12-31); kind parity / full stack pending P12.2+ |
-| P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | `/health` via cluster; systemd prod untouched |
-| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 🔶 Storage layer shipped (2027-01-01): sync `Storage` trait + `SqliteStorage`/`PostgresStorage` selected by `POSTGRES_URL`, atomic schedule claims, explicit `erza storage migrate` with preflight, Postgres CI tests, and opt-in `deploy/k8s/components/postgres-storage` RollingUpdate/PDB component. Cluster rollout pending a Postgres endpoint/Secret (`erza-postgres-url`) and workspace sharing remains open; see `docs/architecture/persistence.md` |
-| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ChatWorkflow prototype: signal→run→query, survives worker restart — ✅ done (2027-01-01); Rust (Option A) pending (ADR-0009) |
+| P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | 🔶 Manifests + pinned overlay images + Kustomize render/CI check done (2027-01-01); cluster apply/rollout/exec `/health` pending/unverified (owner cluster access needed) |
+| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 🔶 Storage layer shipped (2027-01-01): sync `Storage` trait + `SqliteStorage`/`PostgresStorage` selected by `POSTGRES_URL`, atomic schedule claims, explicit `erza storage migrate` with preflight, Postgres CI tests, and opt-in `deploy/k8s/components/postgres-storage` RollingUpdate/PDB component. Cluster rollout pending a Postgres endpoint/Secret (`erza-postgres-url`); workspace sharing, TLS follow-up, and deferred review minors remain open; see `docs/architecture/persistence.md` |
+| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ✅ Go worker repaired/tested/CI-wired and locally verified (2027-01-01): ChatWorkflow signal→run→query, duplicate ignored, Cancel, survives worker restart. Residuals: daemon-side `turn_seq` idempotency, continue-as-new bound, compose inter-container e2e on normal Docker; Rust (Option A) pending (ADR-0009) |
 | P12.5 | Temporal on k8s; ChatWorkflow production (shadow → cutover); schedules → Temporal Schedules | Chats durable across deploys/restarts; UI-visible runs |
 | P12.6 | TaskWorkflow + live Sana handoff (needs Phase 10 endpoint) | One real handoff completes durably end-to-end |
 | P12.7 | Kafka relay + consumers; Qdrant hybrid memory; Mem0 extraction (gated per tech) | Vector recall beats keyword-only on measured queries |
@@ -330,17 +389,31 @@ measured with `free -m`/load at each phase.
    dev overlay for the `erza daemon` alone (loopback bind and token
    auth preserved; access via `docker exec`). Kind parity pending
    with P12.2.
-3. **P12.4 spike:** ✅ done (2027-01-01): Temporal compose stack
-   (`deploy/temporal/docker-compose.yml`) + Go bridge worker
-   (`deploy/temporal/go-worker/`) with ChatWorkflow prototype;
-   SDK decision recorded as ADR-0009 (Option B Go bridge);
-   Option A (native Rust SDK) remains pending.
+3. **P12.2 staging manifests:** 🔶 repo work done (2027-01-01): base +
+   overlays render with real images (dev `erza:dev`, staging/prod pinned to
+   CI-pushed git-sha tag), Kustomize render check in CI; no rendered
+   `:placeholder`. **Cluster apply/rollout/health remains pending** owner
+   cluster access and reproducible evidence; earlier apply worklog is
+   unverified (see P12.2 status above).
 4. **P12.3 storage layer:** ✅ done (2027-01-01): `Storage` trait,
    `SqliteStorage` default, `PostgresStorage` selected by `POSTGRES_URL`
    (fail-fast, no silent fallback), atomic schedule claims, `erza storage
    migrate` with preflight/verification, Postgres CI service tests, and the
    opt-in `deploy/k8s/components/postgres-storage` component for
-   RollingUpdate/PDB. Cluster rollout waits on a Postgres endpoint + Secret
-   `erza-postgres-url`; workspace sharing remains pending.
-5. Revisit this plan at each phase gate; ADR-0006's deferred technologies
+   RollingUpdate/PDB. **Cluster rollout pending** a Postgres endpoint + Secret
+   `erza-postgres-url`; workspace sharing, TLS follow-up, and review minors
+   remain pending.
+5. **P12.4 Temporal Go worker:** ✅ fixed/tested/CI-wired/locally verified
+   (2027-01-01): compile defects fixed, workflow/activity tests added, all
+   `cmd` binaries built by the Dockerfile, CI `go-worker` job added,
+   ChatWorkflow signal→run→query + duplicate ignore + Cancel + worker-restart
+   durability verified locally (host-network containers; see P12.4 status).
+   Residuals: daemon `/run` `turn_seq` idempotency and continue-as-new bound
+   must land before production P12.5; Option A native Rust SDK remains pending
+   (ADR-0009).
+6. **P12.5+:** Temporal on k8s/production ChatWorkflow and schedules, then
+   TaskWorkflow + Sana handoff, Kafka/Qdrant/Mem0, Graphify, hardening per
+   their gates. VPS capacity decision (§12) and cluster/endpoint resources are
+   owner prerequisites; revisit this plan at each phase gate.
+7. Revisit this plan at each phase gate; ADR-0006's deferred technologies
    are adopted only as their phase exits are met.

@@ -38,8 +38,41 @@ jobs:
         env:
           POSTGRES_URL: postgres://postgres:erza@localhost:5432/erza
         run: cargo test -p erza-storage --test postgres -- --test-threads=1
+      - name: Render Kustomize overlays (no placeholder images)
+        run: |
+          for env in dev staging prod; do
+            kubectl kustomize "deploy/k8s/overlays/${env}" > "/tmp/erza-${env}.yaml"
+            if grep -q 'ghcr.io/bitspark-solutions/erza:placeholder' "/tmp/erza-${env}.yaml"; then
+              echo "overlay ${env} still renders the placeholder image"; exit 1
+            fi
+            grep -q 'kind: Deployment' "/tmp/erza-${env}.yaml"
+          done
       - name: Build release (Linux daemon workspace)
         run: cargo build --release --workspace --exclude erza-ui
+
+  # P12.4 Temporal Go bridge worker: compile, vet, unit tests, and Docker
+  # image build (all cmd binaries) on every push/PR.
+  go-worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/temporal/go-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: deploy/temporal/go-worker/go.mod
+          cache-dependency-path: deploy/temporal/go-worker/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Build
+        run: go build ./...
+      - name: Build worker image
+        run: docker build -t erza-temporal-go-worker -f Dockerfile .
 
   # The native erza-ui console is a Windows desktop app. Keep its CI on a
   # Windows runner so Linux/VPS jobs never need a GUI stack or build it.

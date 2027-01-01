@@ -1,4 +1,4 @@
-# Handoff prompt — Erza after P12.3 storage layer
+# Handoff prompt — Erza after P12.3 storage layer (updated for P12.2/P12.4 truth)
 
 Copy/paste the block below into a fresh session.
 
@@ -8,57 +8,73 @@ You are continuing work on **Erza** at `C:\Users\Mohsin\Projects\erza`
 (Rust workspace, Git repo on `main`). Work on `main` directly; the user does
 not want feature branches for this work.
 
-## Current state (end of P12.3 storage layer)
+## Current state (2027-01-01 truth-up)
 
-- `main` is clean and pushed to `origin/main` at commit **`30ed199`**
-  (`fix: address P12.3 review (migration thread, network bounds, conflict handling)`).
-- P12.3 **storage layer** is complete and merged:
+- P12.3 **storage layer** is complete and merged (base commit `30ed199`):
   - Sync `Storage` trait with `SqliteStorage` (default) and `PostgresStorage`
     selected by `POSTGRES_URL` (unset/empty → SQLite; set → Postgres, fail-fast,
     no silent fallback, never log/print URL value or password).
   - Atomic schedule claims via `claim_due_schedules` on both backends.
   - Explicit `erza storage migrate [--sqlite <path>]` (read-only quiescent
-    source, preflight refuses duplicate `memory_items(profile_id, content)`,
-    duplicate `messages(session_id, seq)`, and FK orphans before writes;
-    single-transaction copy in FK order preserving ids/seq; bare
-    `ON CONFLICT DO NOTHING`; identity sequence advance; count verification;
-    runs on dedicated `erza-migrate` thread).
-  - Postgres schema: BIGINT Unix-second timestamps, BIGSERIAL ids,
-    `UNIQUE(session_id, seq)` messages, `UNIQUE(profile_id, content)` memory,
-    GIN `to_tsvector('simple')` memory index.
-  - Postgres sync client runs on dedicated `erza-postgres` worker thread;
-    connect timeout 5s, `statement_timeout=30s`, `lock_timeout=5s`,
-    client-side `tcp_user_timeout=30s` and keepalives idle 30s/interval 10s/
-    3 retries. Plain TCP (`NoTls`) only in P12.3.
-  - CLI selection/doctor wired; Postgres integration tests
-    (`crates/erza-storage/tests/postgres.rs`, skip if `POSTGRES_URL` unset);
-    CI `postgres:15-alpine` service step.
-  - Opt-in Kustomize component
-    `deploy/k8s/components/postgres-storage/` sets `replicas: 2`,
-    RollingUpdate `maxUnavailable: 1`/`maxSurge: 1`, `POSTGRES_URL` from Secret
-    `erza-postgres-url` key `url`, PDB `minAvailable: 1`. No overlay includes
-    it yet; base manifests stay `Recreate` + PDB `maxUnavailable: 1`.
-  - Docs updated: `docs/architecture/persistence.md`,
-    `docs/scale-out-plan.md`.
-  - Worklogs (append-only):
-    `worklogs/2026-12-31_213737_p12-3-postgres-storage.md` and
-    `worklogs/2026-12-31_215648_p12-3-review-fixes.md`.
+    source, preflight refuses duplicates/orphans, single-transaction copy,
+    identity sequence advance, count verification, dedicated thread).
+  - Postgres schema (BIGINT timestamps, BIGSERIAL ids, unique constraints, GIN
+    FTS index), dedicated worker thread, timeouts/keepalives, `NoTls` only.
+  - Postgres integration tests + CI service; opt-in Kustomize component
+    `deploy/k8s/components/postgres-storage/` (not included in any overlay).
+  - **Still pending:** cluster rollout (needs Postgres endpoint + Secret
+    `erza-postgres-url` key `url`), workspace sharing for multi-replica runs,
+    TLS follow-up, and deferred review minors (see below).
+- **P12.2 staging manifests — repo work fixed, cluster apply pending/unverified:**
+  - `deploy/k8s/base` + overlays `dev|staging|prod`; base keeps an intentional
+    `:placeholder` and each overlay now overrides `images:` (dev → `erza:dev`,
+    staging/prod → pinned `ghcr.io/bitspark-solutions/erza:<main-sha>`).
+  - `kubectl kustomize` renders all three without `:placeholder`; CI has a
+    render check rejecting placeholder images.
+  - The earlier worklog `worklogs/2027-01-01_000000_p12-2-vps-apply.md`
+    claimed a VPS apply/rollout/health check, but the overlay then rendered
+    the non-existent `:placeholder` image, the plan checkboxes are unchecked,
+    and no reproducible cluster evidence exists. Treat that apply as
+    **unverified**; re-run
+    `docs/superpowers/plans/2027-01-01-vps-k3s-staging-apply.md` against the
+    cluster (with pinned image) before marking P12.2 done.
+- **P12.4 Temporal Go worker — fixed, tested, CI-wired, locally verified:**
+  - `deploy/temporal/go-worker/` code repaired: missing `workflows` import,
+    `start` (`chat-{session_id}` ID + `ChatWorkflowInput`), `signal`
+    (`UserMessage{prompt, turn_seq}` / `Cancel` + documented flags), `query`
+    (`QueryWorkflow`), Dockerfile builds all four binaries. Controller:
+    `deploy/temporal/README.md`.
+  - Tests: `workflows/workflows_test.go` (Temporal test-suite: signal→run→query,
+    duplicate ignore, failed-turn retry), `activities/activities_test.go`
+    (httptest mapping/error). CI `go-worker` job runs gofmt/vet/test/build +
+    Docker build.
+  - Local verification 2027-01-01 (Go 1.22 container build/test; Temporal
+    auto-setup 1.26.2 + PostgreSQL 16 + Erza mock daemon): start, signal turn 1,
+    query Status/LastResult, worker restart preserves state, turn 2, duplicate
+    ignored, Cancel → cancelled; daemon transcript/usage updated. Docker bridge
+    networking was broken on the local host, so verification used host-network
+    containers; committed compose inter-container path still needs a
+    normal-Docker/CI e2e check.
+  - **Residuals before P12.5:** daemon `POST /run` lacks `turn_seq` idempotency
+    (activity retry can double-append), ChatWorkflow has no continue-as-new
+    bound; Option A (native Rust SDK) remains pending (ADR-0009).
+- **Truth-up docs (2027-01-01):** `docs/roadmap.md`,
+  `docs/scale-out-plan.md`, `docs/decisions/0009-sdk-decision.md`,
+  `docs/production-checklist.md`, architecture docs, P12.2 plan status, and
+  new append-only worklog record the above honestly. Old P12.2/P12.4 worklogs
+  remain in history as originally written; the new worklog supersedes their
+  unverified claims.
 - Reference docs:
-  - Design: `docs/superpowers/specs/2027-01-01-p12-3-postgres-storage-design.md`
-  - Plan: `docs/superpowers/plans/2027-01-01-p12-3-postgres-storage.md`
-  - Architecture: `docs/architecture/persistence.md`
-  - Roadmap/scale-out: `docs/scale-out-plan.md`, `docs/roadmap.md`
+  - Design/plan P12.3: `docs/superpowers/specs/2027-01-01-p12-3-postgres-storage-design.md`,
+    `docs/superpowers/plans/2027-01-01-p12-3-postgres-storage.md`
+  - Architecture: `docs/architecture/persistence.md`, `docs/scale-out-plan.md`,
+    `docs/roadmap.md`
   - Hermes harness reference: `docs/hermes-harness-reference.md`
-- Verification done at `30ed199`:
-  - `cargo fmt --all -- --check`
-  - `cargo clippy --workspace --all-targets -- -D warnings`
-  - `cargo test --workspace --offline`
-  - release builds `erza-cli` and `erza-ui`
-  - `POSTGRES_URL` Postgres integration suite: 12 passed against local
-    `postgres:15-alpine` container `erza-pg-test` on host port 55432
-    (CI uses 5432; local 5432 was occupied). Local URL was
-    `postgres://postgres:<local-test-password>@localhost:55432/erza`; do not
-    print real credentials in logs/output.
+- Prior verification at `30ed199`: `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace --offline`, release builds `erza-cli`/`erza-ui`,
+  Postgres integration suite (12 passed against local `erza-pg-test` on host
+  55432; CI uses 5432). Never print credentials or `POSTGRES_URL`.
 - `tcp_user_timeout` is only applied by tokio-postgres on Linux; elsewhere
   keepalives are the client-side dead-peer detection.
 
@@ -66,6 +82,9 @@ not want feature branches for this work.
 
 - On Windows PowerShell, use `$cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"`.
 - Run Cargo with `--offline` where possible; dependency cache is populated.
+- A Go toolchain exists at `C:\Users\Mohsin\sdk\go1.26.4\bin\go.exe` (not on
+  PATH) and `golang:1.22-alpine` is available in Docker; Docker bridge
+  networking/DNS and buildx registry proxy are unreliable on this host.
 - No daemon route/loopback/token-auth changes as part of storage work.
 - Never print or log `POSTGRES_URL` (may contain a password).
 - Worklogs are append-only: create a NEW `worklogs/YYYY-MM-DD_HHMMSS_slug.md`
@@ -95,28 +114,38 @@ not want feature branches for this work.
 6. Opt-in component keeps RWO PVC with `replicas: 2` + RollingUpdate; document
    multi-node rollout caveat (or use RWX/node affinity when multi-node).
 
-## Remaining P12.3 operational work / likely next steps
+## Remaining work / next steps (owner-resource gates marked)
 
-1. P12.3 cluster rollout (operator prerequisites): provision a Postgres
-   endpoint, create Secret `erza-postgres-url` with key `url`, opt an overlay
-   into `deploy/k8s/components/postgres-storage`, then verify with
-   `kubectl apply -k`, `kubectl rollout status deployment/erza-api`, and the
-   exec-curl `/health` check. The VPS capacity may not fit full stack;
-   workspace sharing for multi-replica runs is still open (`docs/scale-out-plan.md`
-   §12–13).
-2. Workspace sharing for multiple replicas: tool file access assumes one
-   writer; options include per-session workspaces or task-affinity routing via
-   Temporal workflow ownership (chat workflow = session owner).
-3. Next roadmap phase after P12.3 verification: **P12.5** Temporal on k8s /
-   ChatWorkflow production (shadow → cutover) and schedules → Temporal
-   Schedules; see `docs/scale-out-plan.md` and ADR-0009 (Option B Go bridge is
-   recorded; Option A native Rust SDK remains pending).
-4. Potentially address deferred minors above if user prioritizes them.
+1. **P12.2 cluster apply (owner cluster access):** pin/confirm staging image
+   tag, then follow `docs/superpowers/plans/2027-01-01-vps-k3s-staging-apply.md`
+   (Secret `erza-daemon-token`, `kubectl apply -k deploy/k8s/overlays/staging`,
+   rollout status, exec curl `/health`). Record reproducible evidence in a new
+   worklog before marking P12.2 done.
+2. **P12.3 cluster rollout (owner resources):** provision Postgres endpoint,
+   create Secret `erza-postgres-url` key `url`, opt an overlay into
+   `deploy/k8s/components/postgres-storage`, verify apply/rollout/exec health.
+   Then workspace sharing (code workstream), TLS follow-up, and the deferred
+   minors above.
+3. **P12.4 follow-ups before P12.5:** add `turn_seq` idempotency on daemon
+   `/run` (and thread it through `RunTurn`), add a continue-as-new history
+   bound to ChatWorkflow, and run the committed compose e2e on normal Docker/CI.
+4. **P12.5 (blocked on owner capacity decision + P12.2/P12.3):** Temporal on
+   k8s, production ChatWorkflow shadow→cutover, schedules → Temporal Schedules;
+   see `docs/scale-out-plan.md` §11–14 and ADR-0009.
+5. **Phase 10 live send path (code):** implement Sana/ClickUp/GitHub dispatch
+   with HTTPS outbox/dead-letter tests, then activate with owner-provided
+   endpoints/tokens (`docs/production-checklist.md` §3).
+6. **Other hardening (if prioritized):** Phase 3 cancellation wiring + cap
+   tests; Phase 7 `cargo audit` CI, daemon `approval_mode="prompt"` guard,
+   shell/shutdown/429 tests, security docs; Phase 13 UI tests (browser delivery
+   remains an ADR-0010 future decision).
+7. **P12.6–P12.9 after prerequisites:** TaskWorkflow + live Sana handoff,
+   Kafka/Qdrant/Mem0, Graphify, scale-out hardening. Ask the owner before
+   provisioning (VPS capacity §12).
 
 ## Asking the user to start
 
 Before editing, inspect `docs/roadmap.md` / `docs/scale-out-plan.md` current
-state and ask the user which next task they want (P12.3 rollout prerequisites
-vs workspace sharing vs deferred minors vs P12.5 Temporal). For any new
+state and confirm which task/owner resources are available. For any new
 creative/implementation work, follow the superpowers skill workflow and record
 the outcome in a new append-only worklog mirrored to Notion.

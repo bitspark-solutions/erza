@@ -1,5 +1,10 @@
 # P12.2 erza-api Deployment (daemon workload).
 #
+# Base image is a placeholder on purpose: each overlay must override it
+# (dev -> erza:dev, staging/prod -> a CI-pushed git-sha tag). The CI
+# Kustomize render check rejects any rendered overlay that still contains
+# `:placeholder`.
+#
 # The daemon keeps its loopback-only bind (127.0.0.1:4319, enforced by
 # code), so probes use `exec` + curl inside the container instead of an
 # HTTP probe against the Pod IP (the image already ships curl for this).

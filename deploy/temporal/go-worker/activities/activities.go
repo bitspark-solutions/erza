@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/bitspark-solutions/erza/deploy/temporal/go-worker/workflows"
 	"go.temporal.io/sdk/activity"
 )
 
@@ -72,11 +73,11 @@ func RunTurn(ctx context.Context, input workflows.RunTurnInput) (workflows.RunTu
 	}
 
 	var out struct {
-		SessionID       string `json:"session_id"`
-		FinalText       string `json:"final_text"`
-		TurnsUsed       int    `json:"turns_used"`
-		ToolCallsMade   int    `json:"tool_calls_made"`
-		Usage           struct {
+		SessionID     string `json:"session_id"`
+		FinalText     string `json:"final_text"`
+		TurnsUsed     int    `json:"turns_used"`
+		ToolCallsMade int    `json:"tool_calls_made"`
+		Usage         struct {
 			PromptTokens     int `json:"prompt_tokens"`
 			CompletionTokens int `json:"completion_tokens"`
 			TotalTokens      int `json:"total_tokens"`
@@ -89,12 +90,12 @@ func RunTurn(ctx context.Context, input workflows.RunTurnInput) (workflows.RunTu
 	activity.RecordHeartbeat(ctx, "turn complete")
 
 	return workflows.RunTurnResult{
-		SessionID:       out.SessionID,
-		FinalText:       out.FinalText,
-		TurnsUsed:       out.TurnsUsed,
-		ToolCallsMade:   out.ToolCallsMade,
-		PromptTokens:    out.Usage.PromptTokens,
+		SessionID:        out.SessionID,
+		FinalText:        out.FinalText,
+		TurnsUsed:        out.TurnsUsed,
+		ToolCallsMade:    out.ToolCallsMade,
+		PromptTokens:     out.Usage.PromptTokens,
 		CompletionTokens: out.Usage.CompletionTokens,
-		TotalTokens:     out.Usage.TotalTokens,
+		TotalTokens:      out.Usage.TotalTokens,
 	}, nil
 }

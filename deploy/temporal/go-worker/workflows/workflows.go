@@ -52,13 +52,13 @@ type RunTurnInput struct {
 // RunTurnResult is returned by the RunTurn activity (parsed from the daemon
 // API response).
 type RunTurnResult struct {
-	SessionID       string `json:"session_id"`
-	FinalText       string `json:"final_text"`
-	TurnsUsed       int    `json:"turns_used"`
-	ToolCallsMade   int    `json:"tool_calls_made"`
-	PromptTokens    int    `json:"prompt_tokens"`
-	CompletionTokens int   `json:"completion_tokens"`
-	TotalTokens     int    `json:"total_tokens"`
+	SessionID        string `json:"session_id"`
+	FinalText        string `json:"final_text"`
+	TurnsUsed        int    `json:"turns_used"`
+	ToolCallsMade    int    `json:"tool_calls_made"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	TotalTokens      int    `json:"total_tokens"`
 }
 
 // ChatStatus is the durable state the workflow exposes to queries.
@@ -104,8 +104,8 @@ func ChatWorkflow(ctx workflow.Context, input ChatWorkflowInput) error {
 
 	for {
 		var (
-			msg      UserMessage
-			gotMsg   bool
+			msg       UserMessage
+			gotMsg    bool
 			gotCancel bool
 		)
 

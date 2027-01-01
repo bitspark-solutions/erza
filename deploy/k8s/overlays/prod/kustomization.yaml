@@ -10,3 +10,10 @@ resources:
 replicas:
   - name: erza-api
     count: 1
+
+# Production is still served by the Docker/systemd container deployment on
+# the VPS; this overlay is not applied yet. Pin newTag to a verified main
+# commit image before any apply.
+images:
+  - name: ghcr.io/bitspark-solutions/erza
+    newTag: bf9166d37d8a1fe87dc96640dd2de1eca422ec28

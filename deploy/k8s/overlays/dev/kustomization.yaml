@@ -10,3 +10,9 @@ resources:
 replicas:
   - name: erza-api
     count: 1
+
+# Local dev image built by Tilt/Docker (see Tiltfile).
+images:
+  - name: ghcr.io/bitspark-solutions/erza
+    newName: erza
+    newTag: dev

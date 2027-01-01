@@ -1,6 +1,7 @@
 # ADR-0009: Temporal SDK decision — Go bridge worker vs native Rust SDK
 
-Status: Accepted (P12.4 spike completed, 2027-01-01)
+Status: Accepted (initial decision 2027-01-01; corrected after repair and local
+verification of the P12.4 worker, 2027-01-01)
 
 ## Context
 
@@ -12,16 +13,42 @@ The P12.4 spike requires deciding how Erza integrates with Temporal for long-run
 
 ## Decision
 
-**Option B (Go bridge worker) is adopted for P12.4.** The spike demonstrated that a ChatWorkflow with signal → run → query survives worker/container restarts, with the activity `RunTurn` calling Erza's daemon API over loopback via `host.docker.internal`. The Go SDK's determinism and reliability are well-established; the extra service is small and can be co-located on the same node.
+**Option B (Go bridge worker) is adopted for P12.4.** The Go SDK's determinism
+and reliability are well-established; the extra service is small and can be
+co-located on the same node.
+
+The first 2027-01-01 acceptance entry overstated the evidence: the committed
+Go worker had static compile defects and its worklog still listed verification
+as next steps. After repairing the worker (imports, workflow start inputs/ID,
+`UserMessage`/`Cancel` signal CLI, `QueryWorkflow` CLI, all four binaries in
+the Dockerfile) and adding workflow/activity tests plus a CI `go-worker` job,
+the prototype was verified locally on 2027-01-01 against Temporal auto-setup
+1.26.2 + PostgreSQL 16 + the Erza daemon (mock provider): workflow ID
+`chat-{session_id}`, `UserMessage{prompt, turn_seq}` signal → `RunTurn`
+activity `POST /run` → `Status`/`LastResult` queries worked; duplicate turns
+were ignored; a worker container restart preserved workflow state and allowed
+turn 2; `Cancel` completed the workflow as `cancelled`. The local hosting
+environment could not route between new Docker bridge containers, so that
+verification used host-network containers; the committed compose
+inter-container path still needs a normal-Docker/CI check. `go build ./...` /
+`go test ./...` also passed inside `golang:1.22-alpine`.
 
 Option A (native Rust) is recorded as a pending optimization. When the Rust Temporal SDK matures to the point of matching the Go SDK's feature set (especially deterministic signal handling, activity heartbeats with cross-process recovery, and documented migration patterns), the decision can be revisited. At that point the Go bridge can be replaced with a native worker without changing the workflow definition or the daemon API contract.
 
 ## Consequences
 
-- **Positive:** Immediate working prototype; leverages proven Go Temporal SDK patterns; no changes to Erza's Rust core needed for P12.4; signal/selector/timeout pattern from `temporal-pipeline` works as expected; workflow state durable in Temporal PostgreSQL, surviving restarts; Erza daemon API (`POST /run`) is the only integration point required from the Rust side.
-
-- **Trade-off:** One additional small service (Go worker) runs alongside the Erza binary; minimal network overhead from daemon calls; Go module and Dockerfile add to the repo surface; the Erza binary no longer embeds the Temporal SDK, which was a long-term goal (Option A) but is deferred.
+- **Positive:** Working, tested prototype; leverages proven Go Temporal SDK patterns; no changes to Erza's Rust core needed for P12.4; workflow state durable in Temporal PostgreSQL. Verified locally: duplicate signals ignored, worker restart preserves turns, Cancel completes the workflow.
+- **Trade-off:** One additional small service (Go worker) runs alongside the Erza binary; Go module/Dockerfile add repo surface; the Erza binary does not embed the Temporal SDK (Option A deferred).
+- **Known residuals before production P12.5:** `POST /run` does not accept
+  `turn_seq`, so an activity retry after a crash mid-turn can double-append a
+  user message; ChatWorkflow has no continue-as-new history bound; normal
+  Docker compose inter-container end-to-end verification remains open.
 
 ## History
 
-- 2027-01-01: ADR-0009 accepted after P12.4 spike demonstrated Option B working (Go bridge worker with ChatWorkflow prototype, signal → run → query via `go.temporal.io/sdk`, activities calling Erza daemon API at 127.0.0.1:4319).
+- 2027-01-01: Initial ADR accepted after the P12.4 spike was recorded; the
+  underlying worker had compile defects and unverified durability claims.
+- 2027-01-01 (corrective): Worker repaired and covered by Go tests/CI; local
+  Temporal stack verification completed (signal→run→query, duplicate ignore,
+  Cancel, worker restart); compose networking caveat and P12.5 residuals
+  recorded. Option A remains pending.

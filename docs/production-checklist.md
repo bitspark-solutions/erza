@@ -1,9 +1,12 @@
 # Production checklist — resource activation
 
-Everything in this document is **configuration/resources only**. The Erza
-codebase is development-complete (Phases 0–11, see `docs/roadmap.md`); each
-item below unblocks activation of an already-built, already-tested feature.
-Check items off in order.
+This document covers **resource activation and role decisions**, not all
+remaining code work. The Erza core runtime is implemented for Phases 0–9 and
+13; Phases 3, 7, 10, and 11 have documented code gaps, and Phase 12 scale-out
+is in progress (see `docs/roadmap.md`). In particular, Phase 10 live
+integrations require implementing the actual send path before endpoints/tokens
+can activate them; check items off in order and pair them with the roadmap
+work items.
 
 > **Security rule for this whole list:** never paste real secrets (API keys,
 > tokens, passwords, private keys) into chat, git, or logs. Put values
@@ -113,11 +116,15 @@ sudo systemctl daemon-reload && sudo systemctl enable --now erza-docker
 (from the VPS) returns ok with limits reported, and `journalctl -u
 erza-docker` shows clean startup/shutdown.
 
-## 3. Phase 10 live integrations — currently dry-run complete
+## 3. Phase 10 live integrations — **not config-only** (send path missing)
 
-Code is local-first complete (`docs/architecture/collaboration.md`):
-outbox events dispatch to file/HTTPS, planners for Sana/ClickUp/GitHub.
-Activation needs only config (`[collab]` in `config.toml`) + secrets:
+Only the local-first pieces exist (`docs/architecture/collaboration.md`):
+outbox lifecycle events dispatch to file/HTTPS, and planners for
+Sana/ClickUp/GitHub produce dry-run payloads (`erza collab plan` always prints
+`planned_not_sent: true`). `[collab]` endpoints/tokens/dry_run are validated
+but no code sends Sana/ClickUp/GitHub request payloads, and the "CI
+verification" scope is absent. **Implement the live send path (code) plus
+tests before activation can work.** Resources still needed once code lands:
 
 | Integration | Needed | Secret env var |
 |---|---|---|

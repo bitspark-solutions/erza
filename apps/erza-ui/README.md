@@ -1,7 +1,10 @@
 # Erza UI
 
-Native Rust desktop console for the local Erza daemon. It lists sessions and
-can create or continue a session by sending a prompt to `POST /run`.
+Native Rust desktop console for the local Erza daemon. It lists sessions,
+can create or continue a session by sending a prompt to `POST /run`, and
+shows the selected session's transcript via `GET /sessions/{id}/messages`.
+It ships with the Aurora theme and custom window chrome; browser delivery
+remains a future ADR-0010 decision.
 
 `erza-ui` is a Windows desktop app for the local profile. It is not part of
 the Linux VPS deployment: the `Dockerfile` builds only `erza-cli`, and the

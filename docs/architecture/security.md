@@ -6,8 +6,10 @@ Security is foundational (spec §7.9), not bolted on. Milestone 1 posture:
 
 - Erza runs from its own data directory, database, workspace, and config.
   Nothing reads or writes Sana's state, environment, or service.
-- No network listener exists in Milestone 1 (CLI only). When a daemon/API
-  arrives (Phase 9) it must bind loopback/Unix socket with authentication.
+- The Phase 9 daemon/API binds loopback only (`127.0.0.1:4319`) with token
+  auth (`x-erza-token`), body/prompt/concurrency limits, and structured
+  access logs; there is no public listener. In k8s the loopback bind is
+  preserved and probes use `exec curl` inside the container.
 
 ## Credentials
 
@@ -42,7 +44,9 @@ labelled as memory content, not user turns.
 
 ## Residual risks / next hardening (Phase 7)
 
-Richer approval channels for the daemon (Phase 9), per-tool allowlists per profile,
-audit log table for tool calls beyond current rows, OS-level sandboxing for
-the daemon user, rate/resource limits, and dependency auditing in CI
-(`cargo audit` job placeholder documented in roadmap).
+Richer approval channels for the daemon (Phase 9): the daemon currently
+still installs the stdin approver when `approval_mode = "prompt"` (guard
+pending), per-tool allowlists per profile, audit log table for tool calls
+beyond current rows, OS-level sandboxing for the daemon user, and dependency
+auditing in CI (`cargo audit` is not yet a CI job). CLI/daemon cancellation
+wiring and cap/cancellation tests are also outstanding (Phase 3).

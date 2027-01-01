@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -12,10 +13,9 @@ import (
 )
 
 func main() {
-	name := flag.String("session", "", "session ID (required)")
+	session := flag.String("session", "", "session ID (required)")
 	taskQueue := flag.String("task-queue", config.ChatTaskQueue(), "Temporal task queue for the workflow")
 	address := flag.String("address", config.TemporalAddress(), "Temporal server address")
-	wait := flag.Bool("wait", false, "wait for workflow to complete and print result (default false)")
 
 	flag.Parse()
 
@@ -25,31 +25,21 @@ func main() {
 		os.Exit(2)
 	}
 
-	if *wait {
-		fmt.Fprintln(os.Stderr, "error: --wait is not supported for ChatWorkflow (long-running); use --wait=false")
-		os.Exit(1)
-	}
-
 	c, err := client.Dial(client.Options{HostPort: *address})
 	if err != nil {
 		log.Fatalf("unable to create Temporal client: %v", err)
 	}
 	defer c.Close()
 
+	workflowID := "chat-" + *session
 	we, err := c.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{
-		ID:        *session,
+		ID:        workflowID,
 		TaskQueue: *taskQueue,
-		Options:   client.StartWorkflowOptions{},
-	}, workflows.ChatWorkflow, *session)
+	}, workflows.ChatWorkflow, workflows.ChatWorkflowInput{SessionID: *session})
 	if err != nil {
 		log.Fatalf("unable to start workflow: %v", err)
 	}
 
 	fmt.Printf("Started workflow\n  WorkflowID: %s\n  RunID:      %s\n", we.GetID(), we.GetRunID())
 	fmt.Println("Chat workflow is now waiting for UserMessage signals (prompt, turn_seq).")
-
-	if *wait {
-		// This should never happen because ChatWorkflow loops indefinitely.
-		fmt.Println("Waiting for workflow to complete (will not finish)")
-	}
 }

@@ -15,3 +15,11 @@ resources:
 replicas:
   - name: erza-api
     count: 1
+
+# P12.2 reproducibility: base uses `:placeholder`; staging must pin a real
+# image. CI's image job publishes ghcr.io/bitspark-solutions/erza:<full-git-sha>
+# on every push to main; confirm the tag exists in GHCR before applying.
+# Before deploying a newer commit, change newTag to that 40-char commit sha.
+images:
+  - name: ghcr.io/bitspark-solutions/erza
+    newTag: bf9166d37d8a1fe87dc96640dd2de1eca422ec28

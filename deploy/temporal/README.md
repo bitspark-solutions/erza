@@ -9,10 +9,12 @@ deploy/temporal/
 ├── docker-compose.yml              # Temporal + PostgreSQL + Temporal UI + go-worker
 ├── temporal-config/development-sql.yaml
 └── go-worker/
-    ├── Dockerfile
+    ├── Dockerfile                  # builds worker, start, signal, query binaries
     ├── go.mod
     ├── workflows/workflows.go      # ChatWorkflow (signals: UserMessage, Cancel; queries: Status, LastResult)
+    ├── workflows/workflows_test.go # Temporal test-suite coverage (signal -> run -> query, idempotency, retry)
     ├── activities/activities.go    # RunTurn -> POST http://<daemon>/run
+    ├── activities/activities_test.go
     ├── internal/config/config.go
     └── cmd/
         ├── worker/
@@ -20,6 +22,18 @@ deploy/temporal/
         ├── signal/
         └── query/
 ```
+
+## Test / build the worker
+
+```powershell
+cd deploy/temporal/go-worker
+go test ./...
+go build ./...
+docker build -t erza-temporal-go-worker .
+```
+
+CI runs `gofmt`, `go vet`, `go test`, `go build`, and the Docker build in
+`.github/workflows/ci.yml` (`go-worker` job).
 
 ## Run
 
@@ -63,6 +77,13 @@ docker compose run --rm --entrypoint ./query go-worker --workflow-id chat-<sessi
 docker compose run --rm --entrypoint ./query go-worker --workflow-id chat-<session-id> --query LastResult
 ```
 
+`--signal` defaults to `UserMessage`; `--prompt` and `--turn-seq` (> 0) are
+required for it. Cancel a workflow with:
+
+```powershell
+docker compose run --rm --entrypoint ./signal go-worker --workflow-id chat-<session-id> --signal Cancel --reason "done"
+```
+
 Durability check: `docker compose restart go-worker`, then send another signal and
 query again — the workflow and its previous turns are still intact in Temporal.
 
@@ -72,3 +93,11 @@ query again — the workflow and its previous turns are still intact in Temporal
 docker compose down
 docker compose down -v   # also removes Temporal Postgres data
 ```
+
+## Known limits of the P12.4 spike
+
+- `RunTurn` calls `POST /run`, which does not yet accept `turn_seq`; an activity
+  retry after a crash mid-turn may therefore append a duplicate user message.
+  Workflow-level duplicate signals are ignored, but daemon-side turn idempotency
+  is a P12.5 prerequisite.
+- The workflow loop is long-running and has no continue-as-new history bound yet.
