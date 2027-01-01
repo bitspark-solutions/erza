@@ -216,3 +216,259 @@ fn storage_migrate_unreachable_postgres_names_env_without_leaking_secret() {
     assert!(!stderr.contains("supersecret"), "leaked secret:\n{stderr}");
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[cfg(unix)]
+fn spawn_stalled_openai_server() -> (
+    u16,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider_port = listener.local_addr().unwrap().port();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept provider request");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        seen_tx.send(()).ok();
+        let _ = stop_rx.recv_timeout(Duration::from_secs(10));
+        let _ = stream.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    (provider_port, seen_rx, stop_tx, server)
+}
+
+#[cfg(unix)]
+#[test]
+fn run_is_cancelled_by_sigint_without_dangling_tasks() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (data_dir, config) = init_data_dir("cancel-run");
+    let (provider_port, seen_rx, stop_tx, server) = spawn_stalled_openai_server();
+    let mut child = erza()
+        .arg("--config")
+        .arg(&config)
+        .args(["run", "--no-stream", "--prompt", "cancel me"])
+        .env("ERZA_PROVIDER_NAME", "openai-compatible")
+        .env(
+            "ERZA_BASE_URL",
+            format!("http://127.0.0.1:{provider_port}/v1"),
+        )
+        .env("ERZA_MODEL", "slow-model")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn erza run");
+
+    seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("erza run should reach the slow provider");
+    let pid = child.id();
+    let status = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(status.success(), "kill -INT failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "run should exit cleanly after cancellation: {status:?}"
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stop_tx.send(());
+            panic!("erza run did not cancel within 5s of SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[cancelled]"), "stderr:\n{stderr}");
+    let _ = stop_tx.send(());
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_cancels_active_turn_and_stays_usable() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (data_dir, config) = init_data_dir("chat-cancel-turn");
+    let (provider_port, seen_rx, stop_tx, server) = spawn_stalled_openai_server();
+    let stdout_path = data_dir.join("chat.stdout.log");
+    let stderr_path = data_dir.join("chat.stderr.log");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let mut child = erza()
+        .arg("--config")
+        .arg(&config)
+        .args(["chat", "--no-stream"])
+        .env("ERZA_PROVIDER_NAME", "openai-compatible")
+        .env(
+            "ERZA_BASE_URL",
+            format!("http://127.0.0.1:{provider_port}/v1"),
+        )
+        .env("ERZA_MODEL", "slow-model")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn erza chat");
+
+    // Wait for the first prompt, then submit a turn that stalls at the provider.
+    let started = Instant::now();
+    loop {
+        let out = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if out.contains("> ") {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("erza chat never reached the prompt; stdout:\n{out}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"cancel this turn\n")
+        .unwrap();
+    child.stdin.as_mut().unwrap().flush().unwrap();
+    seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("chat turn should reach the slow provider");
+
+    let pid = child.id();
+    let status = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(status.success(), "kill -INT failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let err = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let out = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if err.contains("[cancelled]") && out.matches("> ").count() >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stop_tx.send(());
+            panic!("chat did not cancel and re-prompt; stdout:\n{out}\nstderr:\n{err}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The loop must still be usable after the cancelled turn.
+    child.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
+    child.stdin.as_mut().unwrap().flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stop_tx.send(());
+                panic!("erza chat did not exit after /exit");
+            }
+        }
+    };
+    assert!(
+        exit.success(),
+        "chat should exit cleanly after /exit: {exit:?}"
+    );
+    let _ = stop_tx.send(());
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_exits_cleanly_on_sigint_when_idle() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (data_dir, config) = init_data_dir("chat-idle");
+    let stdout_path = data_dir.join("chat.stdout.log");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let mut child = erza()
+        .arg("--config")
+        .arg(&config)
+        .args(["chat"])
+        .env("ERZA_PROVIDER_NAME", "mock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn erza chat");
+
+    // Wait until the chat loop has printed its prompt (handlers installed).
+    let started = Instant::now();
+    loop {
+        let out = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if out.contains("> ") {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("erza chat never reached the prompt; output:\n{out}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let pid = child.id();
+    let status = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(status.success(), "kill -INT failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("erza chat did not exit within 5s of idle SIGINT");
+            }
+        }
+    };
+    assert!(
+        exit.success(),
+        "chat should exit cleanly on idle SIGINT: {exit:?}"
+    );
+    let out = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    assert!(out.contains("[chat] exiting"), "stdout:\n{out}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

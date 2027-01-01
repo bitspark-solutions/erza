@@ -28,6 +28,20 @@ pub struct AgentLoop {
     prompt_cache_key: Option<String>,
 }
 
+/// Resolve once the watch flag is `true`. Checks the current value first so a
+/// cancellation sent before the receiver was cloned is never missed.
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // Sender dropped without cancelling: never resolve.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
     pub final_text: String,
@@ -101,6 +115,7 @@ impl AgentLoop {
         if user_input.trim().is_empty() {
             return Err(AgentError::InvalidInput("user input is empty".into()));
         }
+        self.check_cancelled(&cancel)?;
         if !self
             .storage
             .session_exists(session_id)
@@ -145,11 +160,23 @@ impl AgentLoop {
                     .stream(req)
                     .await
                     .map_err(|e| AgentError::Provider(e.to_string()))?;
-                // Forward events while collecting; honour cancellation between events.
+                // Forward events while collecting; honour cancellation between
+                // events and while waiting on a stalled stream.
                 let mut forwarded = Vec::new();
                 let mut s = Box::pin(stream);
-                while let Some(ev) = s.next().await {
+                loop {
                     self.check_cancelled(&cancel)?;
+                    let next = match &cancel {
+                        Some(rx) => {
+                            let mut rx = rx.clone();
+                            tokio::select! {
+                                ev = s.next() => ev,
+                                _ = wait_for_cancel(&mut rx) => return Err(AgentError::Cancelled),
+                            }
+                        }
+                        None => s.next().await,
+                    };
+                    let Some(ev) = next else { break };
                     let ev = ev.map_err(|e| AgentError::Provider(e.to_string()))?;
                     if let Some(tx) = &events {
                         let _ = tx.send(ev.clone()).await;
@@ -165,7 +192,7 @@ impl AgentLoop {
                         let mut rx = rx.clone();
                         tokio::select! {
                             r = self.provider.complete(req) => r.map_err(|e| AgentError::Provider(e.to_string()))?,
-                            _ = rx.changed() => return Err(AgentError::Cancelled),
+                            _ = wait_for_cancel(&mut rx) => return Err(AgentError::Cancelled),
                         }
                     }
                     None => self
@@ -251,19 +278,24 @@ impl AgentLoop {
 mod tests {
     use super::*;
     use crate::skills::discover_skills;
-    use erza_llm::MockProvider;
+    use erza_llm::{CompletionResponse, MockProvider};
     use erza_storage::SqliteStorage;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
-    fn make_loop(
-        script: Vec<erza_llm::CompletionResponse>,
+    fn make_agent(
+        provider: Arc<dyn LlmProvider>,
         workspace: PathBuf,
+        max_turns: usize,
+        max_tool_calls_per_turn: usize,
+        streaming: bool,
     ) -> (AgentLoop, Arc<dyn Storage>, String) {
         let storage: Arc<dyn Storage> =
             Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
         let sid = storage.create_session("erza", "test").unwrap();
         let _ = discover_skills(PathBuf::new().as_path());
-        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(script));
         let agent = AgentLoop::new(
             provider,
             Arc::new(erza_tools::default_registry()),
@@ -271,13 +303,86 @@ mod tests {
             ContextBuilder::new("You are Erza.".into(), vec![], 4000),
             ToolContext::new(workspace, false),
             "erza".into(),
-            6,
-            8,
-            false,
+            max_turns,
+            max_tool_calls_per_turn,
+            streaming,
             1024,
             None,
         );
         (agent, storage, sid)
+    }
+
+    fn make_loop(
+        script: Vec<CompletionResponse>,
+        workspace: PathBuf,
+    ) -> (AgentLoop, Arc<dyn Storage>, String) {
+        make_agent(Arc::new(MockProvider::new(script)), workspace, 6, 8, false)
+    }
+
+    /// Test-only streaming provider whose events are pushed by the test through
+    /// a channel, so cancellation can be exercised while the stream is stalled.
+    struct ChannelStreamProvider {
+        rx: Mutex<Option<mpsc::Receiver<erza_llm::error::Result<StreamEvent>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ChannelStreamProvider {
+        fn name(&self) -> &str {
+            "test-stream"
+        }
+        fn model(&self) -> &str {
+            "test-model"
+        }
+        async fn complete(
+            &self,
+            _req: CompletionRequest,
+        ) -> erza_llm::error::Result<CompletionResponse> {
+            unreachable!("this provider is only driven through stream()")
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> erza_llm::error::Result<erza_llm::provider::EventStream> {
+            let rx = self
+                .rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("stream() called more than once");
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            Ok(Box::pin(stream))
+        }
+    }
+
+    /// Test-only non-streaming provider that blocks in `complete()` until the
+    /// surrounding `run_turn` future is cancelled.
+    struct BlockingProvider {
+        started: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for BlockingProvider {
+        fn name(&self) -> &str {
+            "blocking"
+        }
+        fn model(&self) -> &str {
+            "blocking-model"
+        }
+        async fn complete(
+            &self,
+            _req: CompletionRequest,
+        ) -> erza_llm::error::Result<CompletionResponse> {
+            self.started.notify_one();
+            std::future::pending::<erza_llm::error::Result<CompletionResponse>>().await
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> erza_llm::error::Result<erza_llm::provider::EventStream> {
+            unreachable!("this provider is only driven through complete()")
+        }
     }
 
     #[tokio::test]
@@ -363,5 +468,171 @@ mod tests {
             }
         }
         assert_eq!(got_text, "streamed!");
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_start_returns_cancelled_without_appending() {
+        let ws = std::env::temp_dir();
+        let (agent, storage, sid) = make_loop(vec![MockProvider::text_response("never")], ws);
+        let (_tx, rx) = watch::channel(true);
+        let err = agent
+            .run_turn(&sid, "please do not run", None, Some(rx))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, AgentError::Cancelled), "unexpected: {err}");
+        assert!(
+            storage.load_messages(&sid).unwrap().is_empty(),
+            "cancelled-before-start turn must not append a user message"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_cancellation_between_events_returns_cancelled_promptly() {
+        let ws = std::env::temp_dir();
+        let (provider_tx, provider_rx) = mpsc::channel(4);
+        let provider = Arc::new(ChannelStreamProvider {
+            rx: Mutex::new(Some(provider_rx)),
+        });
+        let (agent, _storage, sid) = make_agent(provider, ws, 4, 4, true);
+        provider_tx
+            .send(Ok(StreamEvent::TextDelta("partial".into())))
+            .await
+            .unwrap();
+
+        let (events_tx, mut events_rx) = mpsc::channel::<StreamEvent>(4);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let run = tokio::spawn(async move {
+            agent
+                .run_turn(&sid, "stream slowly", Some(events_tx), Some(cancel_rx))
+                .await
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("first streamed event should arrive")
+            .expect("event channel open");
+        assert_eq!(first, StreamEvent::TextDelta("partial".into()));
+
+        // No further provider events arrive (sender stays alive): cancellation
+        // must still abort the stalled stream promptly.
+        cancel_tx.send(true).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run_turn must observe cancellation while the stream is stalled")
+            .expect("run task join");
+        assert!(
+            matches!(&outcome, Err(AgentError::Cancelled)),
+            "unexpected: {outcome:?}"
+        );
+        drop(provider_tx);
+    }
+
+    #[tokio::test]
+    async fn non_streaming_cancellation_race_cancels_inflight_provider() {
+        let ws = std::env::temp_dir();
+        let started = Arc::new(Notify::new());
+        let provider = Arc::new(BlockingProvider {
+            started: started.clone(),
+        });
+        let (agent, _storage, sid) = make_agent(provider, ws, 4, 4, false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let run = tokio::spawn(async move {
+            agent
+                .run_turn(&sid, "wait for provider", None, Some(cancel_rx))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("provider complete() should start");
+        cancel_tx.send(true).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run_turn must cancel an in-flight non-streaming provider")
+            .expect("run task join");
+        assert!(
+            matches!(&outcome, Err(AgentError::Cancelled)),
+            "unexpected: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_cancel_resolves_for_already_cancelled_clone() {
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        // Clone *after* the send: a naive `changed().await` would miss the
+        // already-set flag and hang forever.
+        let mut clone = rx.clone();
+        tokio::time::timeout(Duration::from_millis(200), wait_for_cancel(&mut clone))
+            .await
+            .expect("already-cancelled receiver must resolve immediately");
+    }
+
+    #[tokio::test]
+    async fn max_turns_cap_returns_error() {
+        let ws = std::env::temp_dir();
+        let script: Vec<_> = (0..5)
+            .map(|_| {
+                MockProvider::tool_call_response("list_directory", serde_json::json!({"path":"."}))
+            })
+            .collect();
+        let (agent, storage, sid) =
+            make_agent(Arc::new(MockProvider::new(script)), ws, 2, 8, false);
+        let err = agent
+            .run_turn(&sid, "keep calling tools", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AgentError::MaxTurnsExceeded(2)),
+            "unexpected: {err}"
+        );
+        let msgs = storage.load_messages(&sid).unwrap();
+        let assistant_tool_turns = msgs
+            .iter()
+            .filter(|m| m.role == erza_core::Role::Assistant && !m.tool_calls.is_empty())
+            .count();
+        assert_eq!(assistant_tool_turns, 2, "loop must stop at max_turns");
+    }
+
+    #[tokio::test]
+    async fn max_tool_calls_per_turn_cap_returns_error() {
+        let ws = std::env::temp_dir();
+        let two_calls = CompletionResponse {
+            message: erza_core::Message {
+                role: erza_core::Role::Assistant,
+                content: None,
+                tool_calls: vec![
+                    erza_core::ToolCall {
+                        id: "c1".into(),
+                        name: "list_directory".into(),
+                        arguments: serde_json::json!({"path":"."}),
+                    },
+                    erza_core::ToolCall {
+                        id: "c2".into(),
+                        name: "list_directory".into(),
+                        arguments: serde_json::json!({"path":"."}),
+                    },
+                ],
+                tool_call_id: None,
+                name: None,
+            },
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+        };
+        let (agent, _storage, sid) = make_agent(
+            Arc::new(MockProvider::new(vec![two_calls])),
+            ws,
+            4,
+            1,
+            false,
+        );
+        let err = agent
+            .run_turn(&sid, "two tool calls", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AgentError::MaxToolCallsExceeded(1)),
+            "unexpected: {err}"
+        );
     }
 }

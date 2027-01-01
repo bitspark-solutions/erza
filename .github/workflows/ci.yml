@@ -50,6 +50,18 @@ jobs:
       - name: Build release (Linux daemon workspace)
         run: cargo build --release --workspace --exclude erza-ui
 
+  # Dependency advisory audit (RustSec): fail CI on known vulnerable crates.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies (RustSec advisories)
+        run: cargo audit
+
   # P12.4 Temporal Go bridge worker: compile, vet, unit tests, and Docker
   # image build (all cmd binaries) on every push/PR.
   go-worker:

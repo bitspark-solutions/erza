@@ -870,6 +870,7 @@ checksum = "95ed5e28ad74ffc073f621053b6e5e3e71a105add6990d4a060a455a52a53057"
 name = "erza-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "erza-core",
  "erza-llm",
  "erza-storage",

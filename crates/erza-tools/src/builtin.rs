@@ -689,4 +689,38 @@ mod tests {
         assert!(out.content.contains("permission denied"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn run_command_times_out_and_kills_child_promptly() {
+        let (ctx, dir) = test_ctx();
+        let (command, args) = if cfg!(windows) {
+            ("ping", vec!["-n", "6", "127.0.0.1"])
+        } else {
+            ("sleep", vec!["5"])
+        };
+        let started = std::time::Instant::now();
+        let out = RunCommand
+            .execute(
+                &json!({
+                    "command": command,
+                    "args": args,
+                    "timeout_secs": 1,
+                }),
+                &ctx,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(out.is_error, "expected timeout error, got: {}", out.content);
+        assert!(
+            out.content
+                .contains("timed out after 1s and was terminated"),
+            "unexpected timeout output: {}",
+            out.content
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "timeout+kill path took too long ({elapsed:?}); command was not terminated promptly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

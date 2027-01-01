@@ -3,14 +3,16 @@
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use erza_agent::{discover_skills, erza_system_instructions, AgentLoop, ContextBuilder};
+use erza_agent::{
+    discover_skills, erza_system_instructions, AgentError, AgentLoop, ContextBuilder,
+};
 use erza_core::{Config, StreamEvent};
 use erza_storage::{migrate_sqlite_to_postgres, PostgresStorage, SqliteStorage, Storage};
 use erza_tools::{default_registry, ToolContext};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Parser)]
 #[command(
@@ -280,7 +282,8 @@ fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
 
 /// Shared tool context: workspace jail + write policy from config (ADR-0007).
 /// With approval_mode="prompt" (and writes not pre-approved), each Write/shell
-/// call asks the operator on stderr/stdin. Best suited to `erza run`; in
+/// call asks the operator on stderr/stdin. Best suited to `erza run`; the
+/// daemon rejects this mode at startup (`validate_daemon_approval`), and in
 /// `chat` mode stdin is the conversation loop, so prompting is opt-in only.
 fn tool_context(cfg: &Config) -> ToolContext {
     let base = ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools);
@@ -296,6 +299,18 @@ fn tool_context(cfg: &Config) -> ToolContext {
     } else {
         base
     }
+}
+
+/// Daemon guard: the daemon has no interactive approval channel, so it must
+/// never install the stdin approver (`approval_mode="prompt"` would block a
+/// request handler waiting on stdin). Fail fast at startup instead.
+fn validate_daemon_approval(cfg: &Config) -> Result<()> {
+    if cfg.runtime.approval_mode == "prompt" && !cfg.runtime.allow_write_tools {
+        return Err(anyhow!(
+            "daemon cannot use approval_mode=\"prompt\" (no interactive stdin approval channel); set runtime.approval_mode = \"deny\" or runtime.allow_write_tools = true"
+        ));
+    }
+    Ok(())
 }
 
 fn build_agent(cfg: &Config, storage: Arc<dyn Storage>, no_stream: bool) -> Result<AgentLoop> {
@@ -639,14 +654,27 @@ async fn cmd_run(
         Some(rx) => Some(stream_printer(rx).await),
         None => None,
     };
-    let outcome = agent.run_turn(&sid, &prompt_text, tx, None).await;
+    let (cancel_rx, watcher) = spawn_signal_canceller();
+    let outcome = agent
+        .run_turn(&sid, &prompt_text, tx, Some(cancel_rx))
+        .await;
+    // Reap the signal watcher and stream printer before returning.
+    watcher.abort();
+    let _ = watcher.await;
     if let Some(h) = printer {
         let _ = h.await;
         if cfg.provider.streaming && !no_stream {
             println!();
         }
     }
-    let outcome = outcome.map_err(|e| anyhow!(e))?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(AgentError::Cancelled) => {
+            eprintln!("[cancelled]");
+            return Ok(());
+        }
+        Err(e) => return Err(anyhow!(e)),
+    };
     if no_stream || !cfg.provider.streaming {
         println!("{}", outcome.final_text);
     }
@@ -674,7 +702,20 @@ async fn cmd_chat(
     println!("Erza chat — session {sid}. Type /exit to quit.");
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
-    while let Some(line) = lines.next_line().await? {
+    use std::io::Write;
+    loop {
+        print!("> ");
+        let _ = std::io::stdout().flush();
+        // Ctrl-C while idle exits cleanly; during a turn it cancels only that
+        // turn and the chat loop stays usable.
+        let line = tokio::select! {
+            r = lines.next_line() => r?,
+            _ = wait_for_termination_signal() => {
+                println!("\n[chat] exiting");
+                break;
+            }
+        };
+        let Some(line) = line else { break };
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
@@ -703,7 +744,11 @@ async fn cmd_chat(
             Some(rx) => Some(stream_printer(rx).await),
             None => None,
         };
-        match agent.run_turn(&sid, &line, tx, None).await {
+        let (cancel_rx, watcher) = spawn_signal_canceller();
+        let result = agent.run_turn(&sid, &line, tx, Some(cancel_rx)).await;
+        watcher.abort();
+        let _ = watcher.await;
+        match result {
             Ok(outcome) => {
                 if let Some(h) = printer {
                     let _ = h.await;
@@ -712,6 +757,12 @@ async fn cmd_chat(
                     println!("{}", outcome.final_text);
                 }
             }
+            Err(AgentError::Cancelled) => {
+                if let Some(h) = printer {
+                    let _ = h.await;
+                }
+                eprintln!("[cancelled]");
+            }
             Err(e) => {
                 if let Some(h) = printer {
                     let _ = h.await;
@@ -719,9 +770,6 @@ async fn cmd_chat(
                 eprintln!("error: {e}");
             }
         }
-        print!("> ");
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
     }
     Ok(())
 }
@@ -735,6 +783,8 @@ struct DaemonState {
     token: Option<String>,
     /// Phase 9 hardening: bounds concurrent /run executions (429 beyond).
     run_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Flips to `true` on graceful shutdown so active /run turns cancel.
+    cancel_rx: watch::Receiver<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -917,7 +967,12 @@ async fn run_prompt_handler(
             }
         }
     };
-    match s.agent.run_turn(&session_id, &req.prompt, None, None).await {
+    let cancel = s.cancel_rx.clone();
+    match s
+        .agent
+        .run_turn(&session_id, &req.prompt, None, Some(cancel))
+        .await
+    {
         Ok(out) => (
             axum::http::StatusCode::OK,
             axum::response::Json(serde_json::json!({
@@ -931,6 +986,10 @@ async fn run_prompt_handler(
                     "total_tokens": out.usage.total_tokens,
                 },
             })),
+        ),
+        Err(AgentError::Cancelled) => json_err(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "run cancelled (daemon shutting down)",
         ),
         Err(e) => json_err(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -959,7 +1018,7 @@ async fn access_log(
     resp
 }
 
-async fn shutdown_signal() {
+async fn wait_for_termination_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -975,6 +1034,29 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         ctrl_c.await;
+    }
+}
+
+/// Watch channel + task that flips cancellation to `true` on the next Ctrl-C
+/// or termination signal. Abort/await the handle when the turn ends so no
+/// signal-watcher task is left dangling.
+fn spawn_signal_canceller() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        wait_for_termination_signal().await;
+        let _ = tx.send(true);
+    });
+    (rx, handle)
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -997,10 +1079,17 @@ async fn cmd_daemon(
         cfg.runtime.daemon_addr = sa.to_string();
     }
     cfg.validate().map_err(|e| anyhow!(e))?;
+    validate_daemon_approval(&cfg)?;
     init_tracing(&cfg);
     let storage = open_storage(&cfg)?;
     let agent = Arc::new(build_agent(&cfg, storage.clone(), true)?);
-    spawn_scheduler(storage.clone(), agent.clone(), cfg.agent.profile_id.clone());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    spawn_scheduler(
+        storage.clone(),
+        agent.clone(),
+        cfg.agent.profile_id.clone(),
+        cancel_rx.clone(),
+    );
     let token = cfg.daemon_token();
     if token.is_none() {
         eprintln!(
@@ -1016,6 +1105,7 @@ async fn cmd_daemon(
         storage,
         agent,
         token,
+        cancel_rx,
     });
     let app = axum::Router::new()
         .route("/health", axum::routing::get(health))
@@ -1038,10 +1128,17 @@ async fn cmd_daemon(
         "erza daemon listening on http://{} (loopback only)",
         cfg.runtime.daemon_addr
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| anyhow!(e))?;
+    let shutdown_cancel = cancel_tx.clone();
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            wait_for_termination_signal().await;
+            // Cancel active /run + scheduler turns so graceful shutdown does
+            // not wait on long-running work.
+            let _ = shutdown_cancel.send(true);
+        })
+        .await;
+    let _ = cancel_tx.send(true);
+    serve_result.map_err(|e| anyhow!(e))?;
     println!("erza daemon stopped (graceful shutdown)");
     Ok(())
 }
@@ -1474,14 +1571,26 @@ fn cmd_storage(config_path: Option<&Path>, action: StorageAction) -> Result<()> 
 }
 
 /// Phase 11 scheduler: daemon-side tick that runs due interval jobs through
-/// the agent loop, each in its own `scheduled:<name>` session. The task is
-/// detached (process exit ends it); a job interrupted by shutdown simply
-/// remains due and runs after the next daemon start.
-fn spawn_scheduler(storage: Arc<dyn Storage>, agent: Arc<AgentLoop>, profile_id: String) {
+/// the agent loop, each in its own `scheduled:<name>` session. Shutdown
+/// cancels active runs and stops the tick; an interrupted job remains due and
+/// runs after the next daemon start.
+fn spawn_scheduler(
+    storage: Arc<dyn Storage>,
+    agent: Arc<AgentLoop>,
+    profile_id: String,
+    cancel_rx: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut shutdown_rx = cancel_rx.clone();
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = wait_watch_true(&mut shutdown_rx) => break,
+            }
+            if *cancel_rx.borrow() {
+                break;
+            }
             let now_ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -1490,22 +1599,30 @@ fn spawn_scheduler(storage: Arc<dyn Storage>, agent: Arc<AgentLoop>, profile_id:
                 .claim_due_schedules(&profile_id, now_ts)
                 .unwrap_or_default();
             for job in due {
+                if *cancel_rx.borrow() {
+                    break;
+                }
                 let title = format!("scheduled:{}", job.name);
                 match storage.create_session(&profile_id, &title) {
-                    Ok(sid) => match agent.run_turn(&sid, &job.prompt, None, None).await {
-                        Ok(out) => tracing::info!(
-                            job = %job.name,
-                            session = %sid,
-                            tool_calls = out.tool_calls_made,
-                            "scheduled run completed"
-                        ),
-                        Err(e) => tracing::warn!(
-                            job = %job.name,
-                            session = %sid,
-                            error = %e,
-                            "scheduled run failed"
-                        ),
-                    },
+                    Ok(sid) => {
+                        match agent
+                            .run_turn(&sid, &job.prompt, None, Some(cancel_rx.clone()))
+                            .await
+                        {
+                            Ok(out) => tracing::info!(
+                                job = %job.name,
+                                session = %sid,
+                                tool_calls = out.tool_calls_made,
+                                "scheduled run completed"
+                            ),
+                            Err(e) => tracing::warn!(
+                                job = %job.name,
+                                session = %sid,
+                                error = %e,
+                                "scheduled run failed"
+                            ),
+                        }
+                    }
                     Err(e) => {
                         tracing::warn!(job = %job.name, error = %e, "scheduled run: session create failed")
                     }
@@ -1544,6 +1661,31 @@ mod tests {
         let cfg = temp_cfg();
         let storage = open_storage_with(&cfg, None).unwrap();
         assert_eq!(storage.backend_name(), "sqlite");
+    }
+
+    #[test]
+    fn daemon_rejects_prompt_approval_without_preapproved_writes() {
+        let mut cfg = temp_cfg();
+        cfg.runtime.approval_mode = "prompt".into();
+        cfg.runtime.allow_write_tools = false;
+        let err =
+            validate_daemon_approval(&cfg).expect_err("daemon must reject stdin approval mode");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("approval_mode"), "err: {msg}");
+        assert!(msg.contains("deny"), "err: {msg}");
+        assert!(msg.contains("allow_write_tools"), "err: {msg}");
+    }
+
+    #[test]
+    fn daemon_allows_deny_or_preapproved_writes() {
+        let mut cfg = temp_cfg();
+        cfg.runtime.approval_mode = "deny".into();
+        cfg.runtime.allow_write_tools = false;
+        validate_daemon_approval(&cfg).expect("deny mode is valid for the daemon");
+
+        cfg.runtime.approval_mode = "prompt".into();
+        cfg.runtime.allow_write_tools = true;
+        validate_daemon_approval(&cfg).expect("pre-approved writes do not need stdin approval");
     }
 
     #[test]
