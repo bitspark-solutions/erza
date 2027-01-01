@@ -45,7 +45,7 @@ func TestRunTurnCallsDaemonAndMapsResponse(t *testing.T) {
 	value, err := env.ExecuteActivity(RunTurn, workflows.RunTurnInput{
 		SessionID: "session-1",
 		Prompt:    "hello",
-		TurnSeq:   1,
+		TurnSeq:   7,
 	})
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
@@ -63,6 +63,9 @@ func TestRunTurnCallsDaemonAndMapsResponse(t *testing.T) {
 	}
 	if gotBody["session_id"] != "session-1" || gotBody["prompt"] != "hello" {
 		t.Fatalf("request body = %#v", gotBody)
+	}
+	if gotBody["turn_seq"] != float64(7) {
+		t.Fatalf("request body turn_seq = %#v, want 7", gotBody["turn_seq"])
 	}
 	if result.SessionID != "session-1" || result.FinalText != "done" {
 		t.Fatalf("result = %+v", result)

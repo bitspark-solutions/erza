@@ -29,9 +29,20 @@ const (
 // re-arms its wait (the workflow itself stays alive and durable).
 const idleWait = 10 * time.Minute
 
-// ChatWorkflowInput is the start argument for ChatWorkflow.
+// ContinueAsNewAfterTurns bounds the event history of a single workflow run:
+// once the total completed-turn count reaches a multiple of this value, the
+// workflow continues as new with its durable state carried in the input.
+const ContinueAsNewAfterTurns int64 = 100
+
+// ChatWorkflowInput is the start argument for ChatWorkflow. The durable state
+// fields are populated when a run continues as new so the next run resumes
+// with the same session, turn counters, and last result.
 type ChatWorkflowInput struct {
-	SessionID string `json:"session_id"`
+	SessionID   string `json:"session_id"`
+	Turns       int64  `json:"turns,omitempty"`
+	LastTurnSeq int64  `json:"last_turn_seq,omitempty"`
+	LastPrompt  string `json:"last_prompt,omitempty"`
+	LastResult  string `json:"last_result,omitempty"`
 }
 
 // UserMessage is the payload of the UserMessage signal. TurnSeq is the
@@ -84,8 +95,12 @@ func ChatWorkflow(ctx workflow.Context, input ChatWorkflowInput) error {
 	logger := workflow.GetLogger(ctx)
 
 	state := &ChatStatus{
-		SessionID: input.SessionID,
-		Status:    "waiting",
+		SessionID:   input.SessionID,
+		Status:      "waiting",
+		Turns:       input.Turns,
+		LastTurnSeq: input.LastTurnSeq,
+		LastPrompt:  input.LastPrompt,
+		LastResult:  input.LastResult,
 	}
 
 	if err := workflow.SetQueryHandler(ctx, StatusQuery, func() (*ChatStatus, error) {
@@ -170,5 +185,16 @@ func ChatWorkflow(ctx workflow.Context, input ChatWorkflowInput) error {
 		state.LastTurnSeq = msg.TurnSeq
 		state.Status = "waiting"
 		logger.Info("Turn completed", "session_id", state.SessionID, "turn_seq", msg.TurnSeq, "turns", state.Turns)
+
+		if state.Turns%ContinueAsNewAfterTurns == 0 {
+			logger.Info("History bound reached; continuing as new", "session_id", state.SessionID, "turns", state.Turns)
+			return workflow.NewContinueAsNewError(ctx, ChatWorkflow, ChatWorkflowInput{
+				SessionID:   state.SessionID,
+				Turns:       state.Turns,
+				LastTurnSeq: state.LastTurnSeq,
+				LastPrompt:  state.LastPrompt,
+				LastResult:  state.LastResult,
+			})
+		}
 	}
 }

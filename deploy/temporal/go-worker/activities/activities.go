@@ -38,6 +38,7 @@ func RunTurn(ctx context.Context, input workflows.RunTurnInput) (workflows.RunTu
 	payload := map[string]any{
 		"session_id": input.SessionID,
 		"prompt":     input.Prompt,
+		"turn_seq":   input.TurnSeq,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

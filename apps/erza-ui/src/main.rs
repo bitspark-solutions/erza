@@ -1,6 +1,7 @@
 use std::{
     env,
-    path::PathBuf,
+    ffi::OsString,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -445,11 +446,7 @@ impl ErzaUi {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(title).size(20.0).color(TEXT).strong());
-                let subtitle = if has_selection {
-                    format!("{} · Local session", message_count_label(message_count))
-                } else {
-                    "Start a local session with Erza".to_owned()
-                };
+                let subtitle = session_subtitle(has_selection, message_count);
                 ui.label(RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1374,6 +1371,14 @@ fn paint_assistant_avatar(ui: &mut Ui, size: f32) {
     );
 }
 
+fn session_subtitle(has_selection: bool, message_count: i64) -> String {
+    if has_selection {
+        format!("{} · Local session", message_count_label(message_count))
+    } else {
+        "Start a local session with Erza".to_owned()
+    }
+}
+
 fn message_count_label(count: i64) -> String {
     if count == 1 {
         "1 message".to_owned()
@@ -1387,6 +1392,10 @@ fn format_age(timestamp: i64) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0);
+    format_age_at(timestamp, now)
+}
+
+fn format_age_at(timestamp: i64, now: i64) -> String {
     let age = now.saturating_sub(timestamp);
     if age < 45 {
         "just now".to_owned()
@@ -1450,24 +1459,48 @@ fn spawn_daemon_worker(
     });
 }
 
+fn resolve_daemon_url(env_value: Option<String>) -> String {
+    env_value.unwrap_or_else(|| DEFAULT_DAEMON_URL.to_owned())
+}
+
+fn daemon_endpoint(daemon_url: &str, path: &str) -> String {
+    let base = daemon_url.trim_end_matches('/');
+    let path = path.trim_start_matches('/');
+    format!("{base}/{path}")
+}
+
+fn decode_sessions(body: &[u8]) -> Result<Vec<Session>, String> {
+    serde_json::from_slice::<SessionsResponse>(body)
+        .map(|body| body.sessions)
+        .map_err(|error| format!("Invalid sessions response: {error}"))
+}
+
+fn decode_run_response(body: &[u8]) -> Result<RunResponse, String> {
+    serde_json::from_slice::<RunResponse>(body)
+        .map_err(|error| format!("Invalid run response: {error}"))
+}
+
+fn decode_messages(body: &[u8]) -> Result<Vec<MessageItem>, String> {
+    serde_json::from_slice::<MessagesResponse>(body)
+        .map(|body| body.messages)
+        .map_err(|error| format!("Invalid messages response: {error}"))
+}
+
 async fn fetch_sessions(
     client: &reqwest::Client,
     daemon_url: &str,
     token: Option<&str>,
 ) -> Result<Vec<Session>, String> {
-    let response = authorized(
-        client.get(format!("{}/sessions", daemon_url.trim_end_matches('/'))),
-        token,
-    )
-    .send()
-    .await
-    .map_err(|error| format!("Could not reach daemon: {error}"))?;
-    let response = checked_response(response).await?;
-    response
-        .json::<SessionsResponse>()
+    let response = authorized(client.get(daemon_endpoint(daemon_url, "sessions")), token)
+        .send()
         .await
-        .map(|body| body.sessions)
-        .map_err(|error| format!("Invalid sessions response: {error}"))
+        .map_err(|error| format!("Could not reach daemon: {error}"))?;
+    let response = checked_response(response).await?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Invalid sessions response: {error}"))?;
+    decode_sessions(&body)
 }
 
 async fn run_prompt(
@@ -1478,19 +1511,17 @@ async fn run_prompt(
     prompt: &str,
 ) -> Result<RunResponse, String> {
     let body = RunRequest { session_id, prompt };
-    let response = authorized(
-        client.post(format!("{}/run", daemon_url.trim_end_matches('/'))),
-        token,
-    )
-    .json(&body)
-    .send()
-    .await
-    .map_err(|error| format!("Could not reach daemon: {error}"))?;
-    checked_response(response)
-        .await?
-        .json::<RunResponse>()
+    let response = authorized(client.post(daemon_endpoint(daemon_url, "run")), token)
+        .json(&body)
+        .send()
         .await
-        .map_err(|error| format!("Invalid run response: {error}"))
+        .map_err(|error| format!("Could not reach daemon: {error}"))?;
+    let response = checked_response(response).await?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Invalid run response: {error}"))?;
+    decode_run_response(&body)
 }
 
 async fn fetch_messages(
@@ -1500,10 +1531,9 @@ async fn fetch_messages(
     session_id: &str,
 ) -> Result<Vec<MessageItem>, String> {
     let response = authorized(
-        client.get(format!(
-            "{}/sessions/{}/messages",
-            daemon_url.trim_end_matches('/'),
-            session_id
+        client.get(daemon_endpoint(
+            daemon_url,
+            &format!("sessions/{session_id}/messages"),
         )),
         token,
     )
@@ -1512,10 +1542,10 @@ async fn fetch_messages(
     .map_err(|error| format!("Could not reach daemon: {error}"))?;
     let response = checked_response(response).await?;
     let body = response
-        .json::<MessagesResponse>()
+        .bytes()
         .await
         .map_err(|error| format!("Invalid messages response: {error}"))?;
-    Ok(body.messages)
+    decode_messages(&body)
 }
 
 fn authorized(request: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
@@ -1543,7 +1573,7 @@ fn main() -> ExitCode {
         return run_cli_fallback();
     }
 
-    let daemon_url = env::var("ERZA_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
+    let daemon_url = resolve_daemon_url(env::var("ERZA_DAEMON_URL").ok());
     let token = env::var("ERZA_DAEMON_TOKEN").ok();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1595,32 +1625,50 @@ fn ui_launch_block_reason() -> Option<String> {
     None
 }
 
-fn find_cli_binary() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("ERZA_UI_CLI") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
+fn resolve_cli_binary(
+    explicit: Option<PathBuf>,
+    current_exe: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        if is_file(&path) {
             return Some(path);
         }
     }
 
-    let current = env::current_exe().ok()?;
-    let parent = current.parent()?;
+    let parent = current_exe?.parent()?;
     for name in ["erza.exe", "erza"] {
         let candidate = parent.join(name);
-        if candidate.is_file() {
+        if is_file(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
+fn find_cli_binary() -> Option<PathBuf> {
+    resolve_cli_binary(
+        env::var_os("ERZA_UI_CLI").map(PathBuf::from),
+        env::current_exe().ok().as_deref(),
+        |path| path.is_file(),
+    )
+}
+
+fn cli_program_path(resolved: Option<PathBuf>, is_windows: bool) -> PathBuf {
+    resolved.unwrap_or_else(|| PathBuf::from(if is_windows { "erza.exe" } else { "erza" }))
+}
+
+fn forwarded_cli_args<I>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    args.into_iter().skip(1).collect()
+}
+
 fn run_cli_fallback() -> ExitCode {
-    let mut command = match find_cli_binary() {
-        Some(path) => std::process::Command::new(path),
-        None if cfg!(windows) => std::process::Command::new("erza.exe"),
-        None => std::process::Command::new("erza"),
-    };
-    command.args(env::args_os().skip(1));
+    let mut command =
+        std::process::Command::new(cli_program_path(find_cli_binary(), cfg!(windows)));
+    command.args(forwarded_cli_args(env::args_os()));
     match command.status() {
         Ok(status) => {
             let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
@@ -1631,5 +1679,201 @@ fn run_cli_fallback() -> ExitCode {
             eprintln!("Install the `erza` CLI or run `cargo run -p erza-cli -- --help`.");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_cli_exists(path: &Path) -> bool {
+        path == Path::new("override/erza")
+            || path == Path::new("bin/erza.exe")
+            || path == Path::new("linux/erza")
+    }
+
+    #[test]
+    fn resolves_daemon_url_default_and_override() {
+        assert_eq!(resolve_daemon_url(None), DEFAULT_DAEMON_URL);
+        assert_eq!(
+            resolve_daemon_url(Some("http://127.0.0.1:5000".to_owned())),
+            "http://127.0.0.1:5000"
+        );
+        // An explicitly set empty value is preserved (matching env::var behavior).
+        assert_eq!(resolve_daemon_url(Some(String::new())), "");
+    }
+
+    #[test]
+    fn builds_daemon_endpoints_without_double_slashes() {
+        assert_eq!(
+            daemon_endpoint("http://127.0.0.1:4319", "sessions"),
+            "http://127.0.0.1:4319/sessions"
+        );
+        assert_eq!(
+            daemon_endpoint("http://127.0.0.1:4319///", "/run"),
+            "http://127.0.0.1:4319/run"
+        );
+        assert_eq!(
+            daemon_endpoint(
+                "http://host/base/",
+                &format!("sessions/{}/messages", "session-1")
+            ),
+            "http://host/base/sessions/session-1/messages"
+        );
+    }
+
+    #[test]
+    fn serializes_run_request() {
+        let existing = RunRequest {
+            session_id: Some("session-1"),
+            prompt: "hello",
+        };
+        assert_eq!(
+            serde_json::to_value(existing).unwrap(),
+            serde_json::json!({"session_id": "session-1", "prompt": "hello"})
+        );
+        let fresh = RunRequest {
+            session_id: None,
+            prompt: "start",
+        };
+        assert_eq!(
+            serde_json::to_value(fresh).unwrap(),
+            serde_json::json!({"session_id": null, "prompt": "start"})
+        );
+    }
+
+    #[test]
+    fn decodes_daemon_json_responses() {
+        let sessions = decode_sessions(
+            br#"{"sessions":[{"id":"s1","title":"First","message_count":2,"updated_at":1700000000}]}"#,
+        )
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s1");
+        assert_eq!(sessions[0].title, "First");
+        assert_eq!(sessions[0].message_count, 2);
+        assert_eq!(sessions[0].updated_at, 1_700_000_000);
+
+        let run = decode_run_response(br#"{"session_id":"s1"}"#).unwrap();
+        assert_eq!(run.session_id, "s1");
+
+        let messages = decode_messages(
+            br#"{"messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":null,"name":"Erza","tool_calls":["search","read"]},
+                {"role":"tool","content":"result","name":"search"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content.as_deref(), Some("hi"));
+        assert!(messages[1].content.is_none());
+        assert_eq!(messages[1].name.as_deref(), Some("Erza"));
+        assert_eq!(messages[1].tool_calls, vec!["search", "read"]);
+        assert_eq!(messages[2].name.as_deref(), Some("search"));
+
+        assert!(decode_sessions(br#"{"other":[]}"#)
+            .unwrap_err()
+            .starts_with("Invalid sessions response:"));
+        assert!(decode_run_response(br#"{"session_id":42}"#)
+            .unwrap_err()
+            .starts_with("Invalid run response:"));
+        assert!(decode_messages(b"not json")
+            .unwrap_err()
+            .starts_with("Invalid messages response:"));
+    }
+
+    #[test]
+    fn formats_transcript_and_session_labels() {
+        assert_eq!(message_count_label(0), "0 messages");
+        assert_eq!(message_count_label(1), "1 message");
+        assert_eq!(message_count_label(12), "12 messages");
+        assert_eq!(
+            session_subtitle(false, 0),
+            "Start a local session with Erza"
+        );
+        assert_eq!(session_subtitle(true, 1), "1 message · Local session");
+        assert_eq!(session_subtitle(true, 3), "3 messages · Local session");
+
+        let now = 100_000;
+        assert_eq!(format_age_at(now, now), "just now");
+        assert_eq!(format_age_at(now - 44, now), "just now");
+        assert_eq!(format_age_at(now + 500, now), "just now");
+        assert_eq!(format_age_at(now - 60, now), "1m ago");
+        assert_eq!(format_age_at(now - 3_599, now), "59m ago");
+        assert_eq!(format_age_at(now - 3_600, now), "1h ago");
+        assert_eq!(format_age_at(now - 86_399, now), "23h ago");
+        assert_eq!(format_age_at(now - 86_400, now), "1d ago");
+        assert_eq!(format_age_at(now - 200_000, now), "2d ago");
+    }
+
+    #[test]
+    fn classifies_status_styles() {
+        assert_eq!(
+            status_style("Running prompt.", true),
+            (ACCENT, "Running prompt.".to_owned())
+        );
+        assert_eq!(status_style("Connecting to Erza daemon.", false).0, WARNING);
+        assert_eq!(status_style("Daemon returned 500: boom", false).0, DANGER);
+        assert_eq!(status_style("Could not reach daemon", false).0, DANGER);
+        assert_eq!(status_style("3 session(s)", false).0, SUCCESS);
+    }
+
+    #[test]
+    fn resolves_cli_binary_override_and_sibling_fallbacks() {
+        assert_eq!(
+            resolve_cli_binary(
+                Some(PathBuf::from("override/erza")),
+                Some(Path::new("bin/erza-ui")),
+                fake_cli_exists,
+            ),
+            Some(PathBuf::from("override/erza"))
+        );
+        // Missing override falls back to a sibling erza.exe.
+        assert_eq!(
+            resolve_cli_binary(
+                Some(PathBuf::from("missing/erza")),
+                Some(Path::new("bin/erza-ui")),
+                fake_cli_exists,
+            ),
+            Some(PathBuf::from("bin/erza.exe"))
+        );
+        // Without a sibling exe, the unix sibling name is used.
+        assert_eq!(
+            resolve_cli_binary(None, Some(Path::new("linux/erza-ui")), fake_cli_exists),
+            Some(PathBuf::from("linux/erza"))
+        );
+        assert_eq!(
+            resolve_cli_binary(None, Some(Path::new("empty/erza-ui")), fake_cli_exists),
+            None
+        );
+        assert_eq!(resolve_cli_binary(None, None, fake_cli_exists), None);
+    }
+
+    #[test]
+    fn selects_cli_program_and_forwards_arguments() {
+        assert_eq!(
+            cli_program_path(Some(PathBuf::from("custom/erza")), true),
+            PathBuf::from("custom/erza")
+        );
+        assert_eq!(cli_program_path(None, true), PathBuf::from("erza.exe"));
+        assert_eq!(cli_program_path(None, false), PathBuf::from("erza"));
+
+        let forwarded = forwarded_cli_args(
+            ["erza-ui", "daemon", "--data-dir", "profile"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert_eq!(
+            forwarded,
+            vec![
+                OsString::from("daemon"),
+                OsString::from("--data-dir"),
+                OsString::from("profile"),
+            ]
+        );
+        assert!(forwarded_cli_args(std::iter::empty::<OsString>()).is_empty());
+        assert!(forwarded_cli_args([OsString::from("erza-ui")]).is_empty());
     }
 }

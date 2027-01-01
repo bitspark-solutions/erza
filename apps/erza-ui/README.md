@@ -54,3 +54,14 @@ minimize/maximize/close, and resize from the window edges.
 
 After Cargo has fetched dependencies, both the build and runtime work without
 an internet connection. The mock provider lets the daemon respond offline.
+
+## Tests
+
+Unit tests cover the non-GUI helpers in `src/main.rs` (daemon URL and endpoint
+construction, JSON request/response handling, transcript and age formatting,
+status styling, and CLI fallback resolution/argument forwarding). They need no
+window or display and drive no browser:
+
+```powershell
+cargo test -p erza-ui --offline
+```

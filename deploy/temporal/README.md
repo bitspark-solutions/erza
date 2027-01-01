@@ -12,7 +12,7 @@ deploy/temporal/
     ├── Dockerfile                  # builds worker, start, signal, query binaries
     ├── go.mod
     ├── workflows/workflows.go      # ChatWorkflow (signals: UserMessage, Cancel; queries: Status, LastResult)
-    ├── workflows/workflows_test.go # Temporal test-suite coverage (signal -> run -> query, idempotency, retry)
+    ├── workflows/workflows_test.go # Temporal test-suite coverage (signal -> run -> query, idempotency, retry, continue-as-new)
     ├── activities/activities.go    # RunTurn -> POST http://<daemon>/run
     ├── activities/activities_test.go
     ├── internal/config/config.go
@@ -96,8 +96,16 @@ docker compose down -v   # also removes Temporal Postgres data
 
 ## Known limits of the P12.4 spike
 
-- `RunTurn` calls `POST /run`, which does not yet accept `turn_seq`; an activity
-  retry after a crash mid-turn may therefore append a duplicate user message.
-  Workflow-level duplicate signals are ignored, but daemon-side turn idempotency
-  is a P12.5 prerequisite.
-- The workflow loop is long-running and has no continue-as-new history bound yet.
+- `RunTurn` sends `turn_seq` on every `POST /run`; the daemon treats an optional
+  `turn_seq` as a turn idempotency key, so an activity retry after a crash
+  mid-turn does not append a duplicate user message. Workflow-level duplicate
+  or out-of-order `UserMessage` signals are also ignored.
+- Event history is bounded with continue-as-new: after
+  `ContinueAsNewAfterTurns` completed turns, `ChatWorkflow` continues as new
+  with `session_id`, total turns, last turn sequence, last prompt, and last
+  result carried in `ChatWorkflowInput`; the next run restores them so queries
+  and duplicate-sequence checks still work.
+- Docker networking caveat: the worker container reaches the host daemon via
+  `host.docker.internal:4319` (Docker Desktop). On Linux `host.docker.internal`
+  does not forward to host loopback; run the worker with `network_mode: host`
+  or an equivalent host-network setup (see Run above).
