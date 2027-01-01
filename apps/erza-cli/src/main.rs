@@ -98,7 +98,7 @@ enum Command {
         #[command(subcommand)]
         action: EventsAction,
     },
-    /// Phase 10 collaboration planners (dry-run payloads; nothing sent).
+    /// Phase 10 collaboration: plan (dry-run preview) and send (live POST).
     Collab {
         #[command(subcommand)]
         action: CollabAction,
@@ -162,7 +162,19 @@ enum EventsAction {
 
 #[derive(Subcommand)]
 enum CollabAction {
+    /// Preview the exact request payload without sending (always dry-run).
     Plan {
+        /// sana | clickup | github
+        kind: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Acceptance criterion (sana only; repeatable).
+        #[arg(long)]
+        criterion: Vec<String>,
+    },
+    /// POST the planned request (requires collab.dry_run = false and token env).
+    Send {
         /// sana | clickup | github
         kind: String,
         title: String,
@@ -414,7 +426,7 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
             Ok(())
         }
         Command::Events { action } => cmd_events(config_path.as_deref(), action).await,
-        Command::Collab { action } => cmd_collab(config_path.as_deref(), action),
+        Command::Collab { action } => cmd_collab(config_path.as_deref(), action).await,
         Command::Schedule { action } => cmd_schedule(config_path.as_deref(), action),
         Command::Storage { action } => cmd_storage(config_path.as_deref(), action),
     }
@@ -1243,46 +1255,152 @@ async fn cmd_events(config_path: Option<&Path>, action: EventsAction) -> Result<
     }
 }
 
-fn cmd_collab(config_path: Option<&Path>, action: CollabAction) -> Result<()> {
-    let cfg = load_config(config_path)?;
-    let CollabAction::Plan {
-        kind,
-        title,
-        description,
-        criterion,
-    } = action;
-    let planned = match kind.as_str() {
-        "sana" => erza_core::collab::sana_handoff(
-            &cfg.collab.sana_endpoint,
-            &title,
-            &description,
-            &criterion.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        ),
+fn build_collab_request<'a>(
+    cfg: &'a Config,
+    kind: &str,
+    title: &str,
+    description: &str,
+    criterion: &[String],
+) -> Result<(erza_core::collab::PlannedRequest, &'a str)> {
+    match kind {
+        "sana" => {
+            let planned = erza_core::collab::sana_handoff(
+                &cfg.collab.sana_endpoint,
+                title,
+                description,
+                &criterion.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .map_err(|e| anyhow!(e))?;
+            Ok((planned, cfg.collab.sana_token_env.as_str()))
+        }
         "clickup" => {
-            erza_core::collab::clickup_task(&cfg.collab.clickup_endpoint, &title, &description)
+            let planned =
+                erza_core::collab::clickup_task(&cfg.collab.clickup_endpoint, title, description)
+                    .map_err(|e| anyhow!(e))?;
+            Ok((planned, cfg.collab.clickup_token_env.as_str()))
         }
         "github" => {
-            erza_core::collab::github_issue(&cfg.collab.github_endpoint, &title, &description)
+            let planned =
+                erza_core::collab::github_issue(&cfg.collab.github_endpoint, title, description)
+                    .map_err(|e| anyhow!(e))?;
+            Ok((planned, cfg.collab.github_token_env.as_str()))
         }
-        other => {
-            return Err(anyhow!(
-                "unknown collab kind '{other}' (expected sana|clickup|github)"
-            ))
+        other => Err(anyhow!(
+            "unknown collab kind '{other}' (expected sana|clickup|github)"
+        )),
+    }
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[REDACTED]")
+    }
+}
+
+/// Read at most `max_bytes` of a response body (never unbounded), and redact
+/// any echo of the bearer token before surfacing it in errors.
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize, secret: &str) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    break;
+                }
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            _ => break,
         }
     }
-    .map_err(|e| anyhow!(e))?;
-    // Dry-run by default: print the exact planned request, send nothing.
-    // Operators dispatch live payloads via `erza events dispatch --url ...`
-    // once endpoints/tokens are configured (parked resources, ADR-0008/0010).
-    let payload = serde_json::json!({
-        "dry_run": cfg.collab.dry_run,
-        "planned_not_sent": true,
-        "method": planned.method,
-        "url": planned.url,
-        "body": planned.body,
-    });
-    println!("{payload}");
-    Ok(())
+    let text = String::from_utf8_lossy(&buf);
+    redact_secret(text.trim(), secret)
+}
+
+async fn cmd_collab(config_path: Option<&Path>, action: CollabAction) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    match action {
+        CollabAction::Plan {
+            kind,
+            title,
+            description,
+            criterion,
+        } => {
+            let (planned, _) = build_collab_request(&cfg, &kind, &title, &description, &criterion)?;
+            // Plan is always a dry-run preview: print the exact planned request,
+            // send nothing, regardless of collab.dry_run.
+            let payload = serde_json::json!({
+                "dry_run": cfg.collab.dry_run,
+                "planned_not_sent": true,
+                "method": planned.method,
+                "url": planned.url,
+                "body": planned.body,
+            });
+            println!("{payload}");
+            Ok(())
+        }
+        CollabAction::Send {
+            kind,
+            title,
+            description,
+            criterion,
+        } => {
+            if cfg.collab.dry_run {
+                return Err(anyhow!(
+                    "collab send refused: collab.dry_run is true; set collab.dry_run = false (or ERZA_COLLAB_DRY_RUN=false) to enable live sends"
+                ));
+            }
+            let (planned, token_env) =
+                build_collab_request(&cfg, &kind, &title, &description, &criterion)?;
+            let token = cfg.secret_from_env(token_env).ok_or_else(|| {
+                anyhow!(
+                    "collab send {kind}: token env var {token_env} is not set; refusing to send"
+                )
+            })?;
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| anyhow!("building HTTP client: {e}"))?;
+            let method = reqwest::Method::from_bytes(planned.method.as_bytes())
+                .map_err(|e| anyhow!("invalid planned method '{}': {e}", planned.method))?;
+            let resp = client
+                .request(method, &planned.url)
+                .bearer_auth(&token)
+                .json(&planned.body)
+                .send()
+                .await
+                .map_err(|e| anyhow!("collab send {kind} to {} failed: {e}", planned.url))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let snippet = read_bounded_body(resp, 512, &token).await;
+                let detail = if snippet.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {snippet}")
+                };
+                return Err(anyhow!(
+                    "collab send {kind} failed: HTTP {} from {}{detail}",
+                    status.as_u16(),
+                    planned.url
+                ));
+            }
+            let summary = serde_json::json!({
+                "sent": true,
+                "kind": kind,
+                "method": planned.method,
+                "url": planned.url,
+                "status": status.as_u16(),
+            });
+            println!("{summary}");
+            Ok(())
+        }
+    }
 }
 
 fn cmd_schedule(config_path: Option<&Path>, action: ScheduleAction) -> Result<()> {

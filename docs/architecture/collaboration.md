@@ -1,9 +1,10 @@
 # Collaboration protocol (Phase 10, local-first)
 
-Erza coordinates; Sana implements (later phases). Only the local-first pieces
-(outbox events + dispatch transport, interaction planners, CLI dry-run) are
-implemented. The request send path to Sana/ClickUp/GitHub is not implemented
-yet, so live activation needs code in addition to endpoints/tokens.
+Erza coordinates; Sana implements (later phases). The local-first pieces
+(outbox events + dispatch transport, interaction planners) and the live
+request send path to Sana/ClickUp/GitHub (`erza collab send`) are implemented.
+Live activation now needs only endpoint/token resources (and `dry_run = false`);
+no further code changes are required for the send transport itself.
 
 ## Outbox events (SQLite, ADR-0006 event seam)
 
@@ -18,11 +19,12 @@ Domain writes enqueue events in the same transaction (storage layer):
 Prompt/response content never enters event payloads.
 
 Dispatch (`erza events dispatch`): `--file <path>` appends one JSON line per
-event (local dry-run transport, marks `sent`); `--url <https>` POSTs each
-event JSON with an optional bearer token read from the env var named by
-`--token-env` (default `ERZA_SANA_TOKEN`). Failures increment `attempts`
-and dead-letter (`failed`) at 5 tries; delivery is at-least-once, so
-consumers must dedupe on event `id`.
+event (local dry-run transport, marks `sent`); `--url <https>` validates the
+endpoint (HTTPS, or HTTP on loopback only) and POSTs each event JSON with an
+optional bearer token read from the env var named by `--token-env` (default
+`ERZA_SANA_TOKEN`). Failures increment `attempts`, persist `last_error`
+(truncated to 500 chars), and dead-letter (`failed`) at 5 tries; delivery is
+at-least-once, so consumers must dedupe on event `id`.
 
 ## Task planners (`erza-core::collab`, `erza collab plan`)
 
@@ -36,9 +38,29 @@ shape payloads — core stays network-free:
 - `github_issue` → `{title, body}` for an issues endpoint.
 
 `erza collab plan <sana|clickup|github> <title> [--description ...]
-[--criterion ...]` prints the planned request with `planned_not_sent: true`.
+[--criterion ...]` is always a dry-run preview: it prints the planned request
+with `planned_not_sent: true` and sends nothing, regardless of `dry_run`.
+
+## Live send (`erza collab send`)
+
+`erza collab send <sana|clickup|github> <title> [--description ...]
+[--criterion ...]` builds the same planner payload and POSTs it as JSON to the
+configured endpoint:
+
+- Refuses when `collab.dry_run = true` (the default) with an error telling the
+  operator to set `dry_run = false` (or `ERZA_COLLAB_DRY_RUN=false`).
+- Requires the token env var named by the kind's `*_token_env` config field
+  (`sana_token_env` / `clickup_token_env` / `github_token_env`); a missing
+  env var fails with an error naming the variable. Token values are never
+  stored in config or printed.
+- Sends `Authorization: Bearer <token>` with a 30s timeout and redirects
+  disabled; only 2xx is success. Non-2xx errors include the status and a
+  bounded (512-byte), token-redacted response snippet. Success prints a JSON
+  summary with `sent: true`, method, url, and status (never the token or auth
+  headers).
+
 Config lives under `[collab]` in `config.toml`: endpoints + token *env-var
-names* + `dry_run` (default true). `dry_run` and endpoints/tokens are only
-validated/printed today; there is no live send path for these planner
-payloads, even with `dry_run = false` and credentials set. Outbox dispatch
-(`erza events dispatch`) is the only transport that actually sends events.
+names* + `dry_run` (default true). Live activation needs only configured
+endpoints and token env vars (resources), with `dry_run = false`. Outbox
+dispatch (`erza events dispatch`) remains the separate transport for outbox
+events.
