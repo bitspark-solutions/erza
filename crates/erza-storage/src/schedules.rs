@@ -1,6 +1,7 @@
 //! Interval schedules (Phase 11): named prompts the daemon runs through
-//! the agent loop every N seconds. Persisted in SQLite; the daemon ticks
-//! every few seconds and executes due jobs in dedicated sessions.
+//! the agent loop every N seconds. Persisted through the shared `Storage`
+//! backend (SQLite or PostgreSQL); the daemon ticks every few seconds and
+//! executes due jobs in dedicated sessions.
 
 use crate::db::{now, Result, SqliteStorage, StorageError};
 #[cfg(test)]

@@ -1,3 +1,8 @@
+# NOTE: the base PVC erza-data is ReadWriteOnce (RWO). This opt-in component
+# keeps that PVC while setting replicas: 2 + RollingUpdate. On a multi-node
+# cluster the surge pod can be scheduled on another node while the old pod
+# still holds the RWO volume, blocking rollout; use RWX storage, node affinity
+# to pin replicas to one node, or a Recreate strategy for multi-node use.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -1,8 +1,9 @@
 //! Transactional outbox (Phase 10): domain events recorded in the same
-//! SQLite database as the writes that caused them, then dispatched to a
-//! transport (local JSONL file, or HTTPS POST) by `erza events dispatch`.
-//! This is the Kafka-class event seam from ADR-0006, at SQLite scale:
-//! at-least-once delivery, bounded retries, no broker to operate.
+//! storage backend/transaction as the writes that caused them (SQLite or
+//! PostgreSQL), then dispatched to a transport (local JSONL file, or HTTPS
+//! POST) by `erza events dispatch`.
+//! This is the Kafka-class event seam from ADR-0006, at embedded-database
+//! scale: at-least-once delivery, bounded retries, no broker to operate.
 
 use crate::db::{now, Result, SqliteStorage};
 #[cfg(test)]

@@ -7,10 +7,21 @@ pub enum StorageError {
     Rusqlite(String),
     #[error("postgres error: {0}")]
     Postgres(String),
+    #[error("postgres connection error: {0}")]
+    PostgresTransport(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("not found: {0}")]
     NotFound(String),
+}
+
+impl StorageError {
+    /// True when the error indicates the Postgres connection itself is no
+    /// longer usable and the worker must drop/reconnect the client. Server
+    /// (SQLSTATE) and caller/application errors keep the healthy connection.
+    pub fn is_connection_error(&self) -> bool {
+        matches!(self, StorageError::PostgresTransport(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -103,6 +114,23 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_profile_next ON scheduled_jobs(profile_id, next_run_at);
 "#;
 
+/// Schema v2 (P12.4): durable daemon `/run` `(session_id, turn_seq)`
+/// idempotency claims/results.
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS run_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_seq INTEGER NOT NULL CHECK (turn_seq > 0),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')),
+    result_json TEXT,
+    claimed_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    PRIMARY KEY (session_id, turn_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_run_turns_status ON run_turns(status, claimed_at);
+"#;
+
+const SCHEMA_VERSION: i64 = 2;
+
 pub struct SqliteStorage {
     pub(crate) conn: Mutex<rusqlite::Connection>,
     pub(crate) fts_available: bool,
@@ -120,6 +148,16 @@ pub(crate) fn now() -> i64 {
     now_secs()
 }
 
+/// Apply all schema versions idempotently and record `PRAGMA user_version`.
+/// Existing v1 databases upgrade in place by creating the v2 `run_turns`
+/// table without touching prior data.
+fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_V1)?;
+    conn.execute_batch(SCHEMA_V2)?;
+    conn.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
+    Ok(())
+}
+
 impl SqliteStorage {
     /// Open (creating if needed) the database at `path`, run migrations, seed profile.
     pub fn open(path: &Path, profile_id: &str, profile_name: &str) -> Result<Self> {
@@ -132,8 +170,7 @@ impl SqliteStorage {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.execute_batch(SCHEMA_V1)?;
-        conn.execute("PRAGMA user_version = 1", [])?;
+        apply_schema(&conn)?;
         // FTS5 is enabled in the bundled SQLite build; degrade gracefully if not.
         let fts_available = conn
             .execute(
@@ -156,7 +193,7 @@ impl SqliteStorage {
     pub fn open_in_memory(profile_id: &str, profile_name: &str) -> Result<Self> {
         let conn = rusqlite::Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA_V1)?;
+        apply_schema(&conn)?;
         let fts_available = conn
             .execute(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(content, tokenize='porter unicode61')",
@@ -235,5 +272,41 @@ mod tests {
         assert_eq!(s.backend_name(), "sqlite");
         let sid = s.create_session("erza", "t").unwrap();
         assert!(s.session_exists(&sid).unwrap());
+    }
+
+    #[test]
+    fn upgrades_v1_sqlite_database_to_current_schema_idempotently() {
+        let dir =
+            std::env::temp_dir().join(format!("erza-schema-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("erza.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute("PRAGMA user_version = 1", []).unwrap();
+        }
+        let check = |s: &SqliteStorage| {
+            let conn = s.conn.lock().unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'run_turns'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 1);
+        };
+        let s = SqliteStorage::open(&db, "erza", "Erza").unwrap();
+        check(&s);
+        drop(s);
+        // Reopening is idempotent.
+        let s2 = SqliteStorage::open(&db, "erza", "Erza").unwrap();
+        check(&s2);
+        drop(s2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

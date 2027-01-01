@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -223,6 +223,7 @@ fn init_profile(tag: &str) -> (PathBuf, PathBuf) {
     let init = Command::new(env!("CARGO_BIN_EXE_erza"))
         .args(["init", "--data-dir"])
         .arg(&data_dir)
+        .env_remove("POSTGRES_URL")
         .output()
         .unwrap();
     assert!(
@@ -578,3 +579,442 @@ fn daemon_graceful_shutdown_on_sigterm() {
     drop(guard);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+fn create_session(config: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_erza"))
+        .arg("--config")
+        .arg(config)
+        .args(["session", "create", "--title", "idem"])
+        .env("ERZA_PROVIDER_NAME", "mock")
+        .env_remove("POSTGRES_URL")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "session create: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn spawn_daemon(config: &Path, port: u16, extra_env: &[(&str, &str)]) -> Guard {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_erza"));
+    cmd.arg("--config")
+        .arg(config)
+        .args(["daemon", "--port", &port.to_string()])
+        .env("ERZA_DAEMON_TOKEN", "test-token-123")
+        .env_remove("POSTGRES_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    Guard(cmd.spawn().unwrap())
+}
+
+fn api(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("x-erza-token: {t}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    ));
+    let resp = http(port, &req);
+    let status = resp
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_text = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let json = serde_json::from_str(body_text).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+fn wait_health(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn message_count(port: u16, sid: &str) -> usize {
+    let (status, json) = api(
+        port,
+        "GET",
+        &format!("/sessions/{sid}/messages"),
+        Some("test-token-123"),
+        None,
+    );
+    assert_eq!(status, 200, "messages resp: {json}");
+    json["messages"].as_array().map(|a| a.len()).unwrap_or(0)
+}
+
+#[test]
+fn daemon_run_turn_seq_idempotency_replay_validation_and_restart() {
+    let (data_dir, config) = init_profile("idem");
+    let sid = create_session(&config);
+    let port = free_port();
+    let daemon = spawn_daemon(&config, port, &[("ERZA_PROVIDER_NAME", "mock")]);
+    wait_health(port);
+
+    // First turn_seq=1 executes the turn and stores the response.
+    let first_body = serde_json::json!({
+        "session_id": sid,
+        "prompt": "turn one",
+        "turn_seq": 1,
+    });
+    let (status, first) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&first_body),
+    );
+    assert_eq!(status, 200, "first run: {first}");
+    assert_eq!(first["session_id"].as_str(), Some(sid.as_str()));
+    assert_eq!(first["final_text"].as_str(), Some("echo: turn one"));
+    assert!(first.get("turns_used").is_some());
+    assert!(first.get("tool_calls_made").is_some());
+    assert!(first["usage"].is_object());
+    assert_eq!(message_count(port, &sid), 2, "user + assistant");
+
+    // Replay same (session_id, turn_seq): identical JSON, no new messages.
+    let (status, replay) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&first_body),
+    );
+    assert_eq!(status, 200, "replay run: {replay}");
+    assert_eq!(replay, first);
+    assert_eq!(message_count(port, &sid), 2, "replay must not append");
+
+    // A differing prompt on replay still returns the original result.
+    let differing = serde_json::json!({
+        "session_id": sid,
+        "prompt": "different prompt on replay",
+        "turn_seq": 1,
+    });
+    let (status, replay2) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&differing),
+    );
+    assert_eq!(status, 200, "differing replay: {replay2}");
+    assert_eq!(replay2, first);
+    assert_eq!(message_count(port, &sid), 2);
+
+    // A new turn_seq appends a new turn.
+    let second_body = serde_json::json!({
+        "session_id": sid,
+        "prompt": "turn two",
+        "turn_seq": 2,
+    });
+    let (status, second) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&second_body),
+    );
+    assert_eq!(status, 200, "second run: {second}");
+    assert_eq!(second["final_text"].as_str(), Some("echo: turn two"));
+    assert_eq!(message_count(port, &sid), 4);
+
+    // Validation: turn_seq requires session_id and must be > 0.
+    let (status, err) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&serde_json::json!({"prompt": "no session", "turn_seq": 1})),
+    );
+    assert_eq!(status, 400, "missing session_id: {err}");
+    let (status, err) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&serde_json::json!({"session_id": sid, "prompt": "zero", "turn_seq": 0})),
+    );
+    assert_eq!(status, 400, "zero turn_seq: {err}");
+    let (status, err) = api(
+        port,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&serde_json::json!({"session_id": sid, "prompt": "neg", "turn_seq": -2})),
+    );
+    assert_eq!(status, 400, "negative turn_seq: {err}");
+    assert_eq!(message_count(port, &sid), 4);
+
+    // Omitted turn_seq behavior unchanged: appends a turn as before.
+    let legacy = serde_json::json!({"session_id": sid, "prompt": "legacy turn"});
+    let (status, legacy_resp) = api(port, "POST", "/run", Some("test-token-123"), Some(&legacy));
+    assert_eq!(status, 200, "legacy run: {legacy_resp}");
+    assert_eq!(
+        legacy_resp["final_text"].as_str(),
+        Some("echo: legacy turn")
+    );
+    assert_eq!(message_count(port, &sid), 6);
+
+    // Results persist across daemon restart.
+    drop(daemon);
+    let port2 = free_port();
+    let daemon2 = spawn_daemon(&config, port2, &[("ERZA_PROVIDER_NAME", "mock")]);
+    wait_health(port2);
+    let (status, replay_after_restart) = api(
+        port2,
+        "POST",
+        "/run",
+        Some("test-token-123"),
+        Some(&first_body),
+    );
+    assert_eq!(status, 200, "restart replay: {replay_after_restart}");
+    assert_eq!(replay_after_restart, first);
+    assert_eq!(message_count(port2, &sid), 6);
+    drop(daemon2);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+fn start_fail_then_success_provider() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for i in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut buf = [0u8; 4096];
+            let mut data = Vec::new();
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        data.extend_from_slice(&buf[..n]);
+                        if let Some(rel) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers_end = rel + 4;
+                            let headers =
+                                String::from_utf8_lossy(&data[..headers_end]).to_lowercase();
+                            let content_len = headers
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            while data.len() < headers_end + content_len {
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => data.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let response = if i == 0 {
+                let body = r#"{"error":"boom"}"#;
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                let body = r#"{"choices":[{"message":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    port
+}
+
+#[test]
+fn daemon_run_turn_seq_failed_turn_is_not_cached_and_retry_succeeds() {
+    let (data_dir, config) = init_profile("idem-fail");
+    // Use non-streaming openai-compatible responses from the local mock server.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let edited = text.replacen("streaming = true", "streaming = false", 1);
+    assert!(edited != text, "expected streaming = true in config.toml");
+    std::fs::write(&config, edited).unwrap();
+    let sid = create_session(&config);
+
+    let provider_port = start_fail_then_success_provider();
+    let base_url = format!("http://127.0.0.1:{provider_port}");
+    let port = free_port();
+    let daemon = spawn_daemon(
+        &config,
+        port,
+        &[
+            ("ERZA_PROVIDER_NAME", "openai-compatible"),
+            ("ERZA_BASE_URL", &base_url),
+            ("ERZA_API_KEY", "test-key"),
+        ],
+    );
+    wait_health(port);
+
+    let body = serde_json::json!({
+        "session_id": sid,
+        "prompt": "retry me",
+        "turn_seq": 1,
+    });
+    // First attempt fails (provider 500) and must release the pending claim:
+    // the user message from the failed attempt remains, but no result cached.
+    let (status, failed) = api(port, "POST", "/run", Some("test-token-123"), Some(&body));
+    assert_eq!(status, 500, "failed attempt: {failed}");
+    assert_eq!(message_count(port, &sid), 1);
+
+    // Retry with the same turn_seq executes again and succeeds.
+    let (status, ok) = api(port, "POST", "/run", Some("test-token-123"), Some(&body));
+    assert_eq!(status, 200, "retry: {ok}");
+    assert_eq!(ok["final_text"].as_str(), Some("recovered"));
+    assert_eq!(message_count(port, &sid), 3);
+
+    // Now the successful result is cached: replay does not call provider again.
+    let (status, replay) = api(port, "POST", "/run", Some("test-token-123"), Some(&body));
+    assert_eq!(status, 200, "cached replay: {replay}");
+    assert_eq!(replay, ok);
+    assert_eq!(message_count(port, &sid), 3);
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn daemon_run_turn_seq_concurrent_duplicate_returns_409_without_reexecuting() {
+    let (data_dir, config) = init_profile("idem-409");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let edited = text.replacen("streaming = true", "streaming = false", 1);
+    assert!(edited != text, "expected streaming = true in config.toml");
+    std::fs::write(&config, edited).unwrap();
+    let sid = create_session(&config);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider_port = listener.local_addr().unwrap().port();
+    let (received_tx, received_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut buf = [0u8; 4096];
+        let mut data = Vec::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(rel) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers_end = rel + 4;
+                        let headers = String::from_utf8_lossy(&data[..headers_end]).to_lowercase();
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        while data.len() < headers_end + content_len {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => data.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = received_tx.send(());
+        let _ = release_rx.recv();
+        let body = r#"{"choices":[{"message":{"content":"concurrent"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let base_url = format!("http://127.0.0.1:{provider_port}");
+    let port = free_port();
+    let daemon = spawn_daemon(
+        &config,
+        port,
+        &[
+            ("ERZA_PROVIDER_NAME", "openai-compatible"),
+            ("ERZA_BASE_URL", &base_url),
+            ("ERZA_API_KEY", "test-key"),
+        ],
+    );
+    wait_health(port);
+
+    let body = serde_json::json!({
+        "session_id": sid,
+        "prompt": "slow turn",
+        "turn_seq": 1,
+    });
+    let first_body = body.clone();
+    let first = std::thread::spawn(move || {
+        api(
+            port,
+            "POST",
+            "/run",
+            Some("test-token-123"),
+            Some(&first_body),
+        )
+    });
+    received_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("provider was not called");
+
+    // While the first request owns the pending claim, a duplicate is rejected
+    // with 409 and does not execute the agent a second time.
+    let (status, conflict) = api(port, "POST", "/run", Some("test-token-123"), Some(&body));
+    assert_eq!(status, 409, "concurrent duplicate: {conflict}");
+
+    let _ = release_tx.send(());
+    let (status, ok) = first.join().unwrap();
+    assert_eq!(status, 200, "first run: {ok}");
+    assert_eq!(ok["final_text"].as_str(), Some("concurrent"));
+    assert_eq!(message_count(port, &sid), 2);
+
+    // Replay now returns the cached original result.
+    let (status, replay) = api(port, "POST", "/run", Some("test-token-123"), Some(&body));
+    assert_eq!(status, 200, "cached replay: {replay}");
+    assert_eq!(replay, ok);
+    assert_eq!(message_count(port, &sid), 2);
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+

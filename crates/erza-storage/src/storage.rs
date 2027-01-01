@@ -5,6 +5,7 @@
 use crate::db::{Result, SqliteStorage};
 use crate::memory::MemoryItem;
 use crate::outbox::OutboxEvent;
+use crate::run_turns::RunTurnClaim;
 use crate::schedules::ScheduledJob;
 use crate::sessions::SessionMeta;
 use erza_core::{Message, ToolCall, Usage};
@@ -181,6 +182,23 @@ pub trait Storage: Send + Sync {
         usage: Usage,
     ) -> Result<()>;
     fn total_usage(&self) -> Result<Usage>;
+
+    /// P12.4 `/run` idempotency: atomically claim `(session_id, turn_seq)`.
+    /// A completed turn returns its stored JSON result; a live pending claim
+    /// returns `InProgress`; stale pending claims (older than
+    /// `RUN_TURN_STALE_SECS`) may be reclaimed.
+    fn claim_run_turn(&self, session_id: &str, turn_seq: i64, now_ts: i64) -> Result<RunTurnClaim>;
+    /// Persist the successful JSON response for a claimed turn.
+    fn complete_run_turn(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+        result_json: &str,
+        now_ts: i64,
+    ) -> Result<()>;
+    /// Release a pending claim after a failed turn so retries can execute;
+    /// completed results are never removed.
+    fn release_run_turn(&self, session_id: &str, turn_seq: i64) -> Result<()>;
 }
 
 impl Storage for SqliteStorage {
@@ -318,6 +336,24 @@ impl Storage for SqliteStorage {
 
     fn total_usage(&self) -> Result<Usage> {
         self.total_usage_impl()
+    }
+
+    fn claim_run_turn(&self, session_id: &str, turn_seq: i64, now_ts: i64) -> Result<RunTurnClaim> {
+        self.claim_run_turn_impl(session_id, turn_seq, now_ts)
+    }
+
+    fn complete_run_turn(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+        result_json: &str,
+        now_ts: i64,
+    ) -> Result<()> {
+        self.complete_run_turn_impl(session_id, turn_seq, result_json, now_ts)
+    }
+
+    fn release_run_turn(&self, session_id: &str, turn_seq: i64) -> Result<()> {
+        self.release_run_turn_impl(session_id, turn_seq)
     }
 }
 

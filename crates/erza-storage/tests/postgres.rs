@@ -1,5 +1,6 @@
 use erza_core::{Message, ToolCall, Usage};
 use erza_storage::migrate_sqlite_to_postgres;
+use erza_storage::run_turns::{RunTurnClaim, RUN_TURN_STALE_SECS};
 use erza_storage::{PostgresStorage, SqliteStorage, Storage, StorageError};
 use std::sync::{Arc, Barrier, Mutex};
 
@@ -14,7 +15,7 @@ fn pg_url() -> Option<String> {
 fn truncate(url: &str) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     client
-        .batch_execute("TRUNCATE profiles, sessions, messages, tool_calls, usage_records, memory_items, outbox_events, scheduled_jobs RESTART IDENTITY CASCADE")
+        .batch_execute("TRUNCATE profiles, sessions, messages, tool_calls, usage_records, memory_items, outbox_events, scheduled_jobs, run_turns RESTART IDENTITY CASCADE")
         .unwrap();
 }
 
@@ -117,10 +118,160 @@ fn reconnects_after_terminated_backend() {
             &[],
         )
         .unwrap();
-    let _ = storage.list_sessions("erza");
+    let first = storage.list_sessions("erza");
+    assert!(
+        matches!(first, Err(StorageError::PostgresTransport(_))),
+        "first call after termination should be a transport error, got: {first:?}"
+    );
     let sessions = storage.list_sessions("erza").unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, sid);
+}
+
+#[test]
+fn run_turn_claim_complete_replay_release_and_cascade() {
+    let Some((storage, _guard)) = fresh_postgres() else {
+        return;
+    };
+    let url = pg_url().unwrap();
+    let sid = storage.create_session("erza", "t").unwrap();
+
+    assert_eq!(
+        storage.claim_run_turn(&sid, 1, 100).unwrap(),
+        RunTurnClaim::Claimed
+    );
+    assert_eq!(
+        storage.claim_run_turn(&sid, 1, 101).unwrap(),
+        RunTurnClaim::InProgress
+    );
+    let result = serde_json::json!({
+        "session_id": sid,
+        "final_text": "hello",
+        "turns_used": 1,
+        "tool_calls_made": 0,
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+    });
+    storage
+        .complete_run_turn(&sid, 1, &result.to_string(), 102)
+        .unwrap();
+    assert_eq!(
+        storage.claim_run_turn(&sid, 1, 103).unwrap(),
+        RunTurnClaim::Completed(result.clone())
+    );
+    assert_eq!(
+        storage.claim_run_turn(&sid, 1, 104).unwrap(),
+        RunTurnClaim::Completed(result)
+    );
+
+    // Failure release allows a retry; stale pending claims are reclaimable.
+    assert_eq!(
+        storage.claim_run_turn(&sid, 2, 200).unwrap(),
+        RunTurnClaim::Claimed
+    );
+    storage.release_run_turn(&sid, 2).unwrap();
+    assert_eq!(
+        storage.claim_run_turn(&sid, 2, 201).unwrap(),
+        RunTurnClaim::Claimed
+    );
+    assert_eq!(
+        storage.claim_run_turn(&sid, 3, 1_000).unwrap(),
+        RunTurnClaim::Claimed
+    );
+    assert_eq!(
+        storage
+            .claim_run_turn(&sid, 3, 1_000 + RUN_TURN_STALE_SECS)
+            .unwrap(),
+        RunTurnClaim::Claimed
+    );
+
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let count: i64 = raw
+        .query_one(
+            "SELECT COUNT(*) FROM run_turns WHERE session_id = $1",
+            &[&sid],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 3);
+    storage.delete_session(&sid).unwrap();
+    let count: i64 = raw
+        .query_one(
+            "SELECT COUNT(*) FROM run_turns WHERE session_id = $1",
+            &[&sid],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0, "session delete must cascade run_turns");
+}
+
+#[test]
+fn concurrent_run_turn_claims_only_one_owner() {
+    let Some((storage, _guard)) = fresh_postgres() else {
+        return;
+    };
+    let url = pg_url().unwrap();
+    let sid = storage.create_session("erza", "t").unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let url = url.clone();
+            let sid = sid.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let s = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+                barrier.wait();
+                s.claim_run_turn(&sid, 1, 100).unwrap()
+            })
+        })
+        .collect();
+    let claims: Vec<RunTurnClaim> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|c| **c == RunTurnClaim::Claimed)
+            .count(),
+        1,
+        "claims: {claims:?}"
+    );
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|c| **c == RunTurnClaim::InProgress)
+            .count(),
+        1,
+        "claims: {claims:?}"
+    );
+}
+
+#[test]
+fn schema_upgrades_existing_database_idempotently() {
+    let Some((storage, _guard)) = fresh_postgres() else {
+        return;
+    };
+    drop(storage);
+    let url = pg_url().unwrap();
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let versions = |client: &mut postgres::Client| -> Vec<i32> {
+        client
+            .query(
+                "SELECT version FROM schema_migrations ORDER BY version",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+    assert_eq!(versions(&mut raw), vec![1, 2]);
+    // Simulate a pre-P12.4 v1 database, then verify open upgrades it.
+    raw.batch_execute("DROP TABLE run_turns; DELETE FROM schema_migrations WHERE version = 2;")
+        .unwrap();
+    assert_eq!(versions(&mut raw), vec![1]);
+    let s = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    assert_eq!(versions(&mut raw), vec![1, 2]);
+    drop(s);
+    let _s = PostgresStorage::open(&url, "erza", "Erza").unwrap();
+    assert_eq!(versions(&mut raw), vec![1, 2]);
 }
 
 #[test]
@@ -338,6 +489,17 @@ fn migration_copies_all_tables_and_is_idempotent() {
             false,
         )
         .unwrap();
+        assert_eq!(
+            s.claim_run_turn(&sid, 1, 100).unwrap(),
+            RunTurnClaim::Claimed
+        );
+        s.complete_run_turn(
+            &sid,
+            1,
+            r#"{"session_id":"migrated","final_text":"hello"}"#,
+            101,
+        )
+        .unwrap();
     }
     let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
     truncate(&url);
@@ -355,6 +517,7 @@ fn migration_copies_all_tables_and_is_idempotent() {
     assert_eq!(inserted["memory_items"], 1);
     assert_eq!(inserted["outbox_events"], 2); // session.created + memory.added
     assert_eq!(inserted["scheduled_jobs"], 1);
+    assert_eq!(inserted["run_turns"], 1);
     let s2 = PostgresStorage::open(&url, "erza", "Erza").unwrap();
     let sessions = s2.list_sessions("erza").unwrap();
     assert_eq!(sessions.len(), 1);
@@ -366,6 +529,62 @@ fn migration_copies_all_tables_and_is_idempotent() {
             .unwrap()
             .len(),
         1
+    );
+    // Migrated run_turn results replay on Postgres.
+    assert_eq!(
+        s2.claim_run_turn(&sessions[0].id, 1, 102).unwrap(),
+        RunTurnClaim::Completed(serde_json::json!({
+            "session_id": "migrated", "final_text": "hello"
+        }))
+    );
+    // Message ids/seq and identity sequences are preserved/advanced: appending
+    // after migration gets the next seq and a fresh serial id.
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let preserved: Vec<(i64, i64)> = raw
+        .query("SELECT id, seq FROM messages ORDER BY seq", &[])
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(preserved, vec![(1, 0), (2, 1)]);
+    let max_msg_id_before: i64 = raw
+        .query_one("SELECT MAX(id) FROM messages", &[])
+        .unwrap()
+        .get(0);
+    let seq = s2
+        .append_message(&sessions[0].id, &Message::user("after migrate"))
+        .unwrap();
+    assert_eq!(seq, 2, "append after migration continues message seq");
+    let max_msg_id_after: i64 = raw
+        .query_one("SELECT MAX(id) FROM messages", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        max_msg_id_after > max_msg_id_before,
+        "messages identity sequence must advance past migrated ids"
+    );
+    let max_usage_id_before: i64 = raw
+        .query_one("SELECT MAX(id) FROM usage_records", &[])
+        .unwrap()
+        .get(0);
+    s2.record_usage(
+        Some(&sessions[0].id),
+        "mock",
+        "mock-model",
+        Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            total_tokens: 2,
+        },
+    )
+    .unwrap();
+    let max_usage_id_after: i64 = raw
+        .query_one("SELECT MAX(id) FROM usage_records", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        max_usage_id_after > max_usage_id_before,
+        "usage_records identity sequence must advance past migrated ids"
     );
     let report2 = migrate_sqlite_to_postgres(&sqlite_path, &url).unwrap();
     assert!(report2.tables.iter().all(|t| t.inserted == 0));
@@ -508,9 +727,17 @@ fn migration_refuses_duplicate_memory_and_orphans() {
         let raw = rusqlite::Connection::open(&orphan_path).unwrap();
         raw.pragma_update(None, "foreign_keys", "OFF").unwrap();
         raw.execute("INSERT INTO sessions (id, profile_id, title, created_at, updated_at) VALUES ('orphan', 'missing', 't', 1, 1)", []).unwrap();
+        raw.execute(
+            "INSERT INTO run_turns (session_id, turn_seq, status, result_json, claimed_at)
+             VALUES ('missing-session', 1, 'completed', '{}', 1)",
+            [],
+        )
+        .unwrap();
     }
     let err = migrate_sqlite_to_postgres(&orphan_path, &url).unwrap_err();
-    assert!(err.to_string().contains("orphan"), "err: {err}");
+    let msg = err.to_string();
+    assert!(msg.contains("orphan"), "err: {msg}");
+    assert!(msg.contains("run_turns -> sessions"), "err: {msg}");
     assert!(target.list_memory("erza", 10).unwrap().is_empty());
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);

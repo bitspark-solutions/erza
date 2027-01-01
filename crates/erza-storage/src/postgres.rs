@@ -6,6 +6,7 @@
 use crate::db::{now, Result, StorageError};
 use crate::memory::MemoryItem;
 use crate::outbox::{OutboxEvent, MAX_ATTEMPTS};
+use crate::run_turns::{is_stale, parse_completed_result, validate_turn_seq, RunTurnClaim};
 use crate::schedules::ScheduledJob;
 use crate::sessions::SessionMeta;
 use crate::storage::{keyword_terms, Storage};
@@ -107,6 +108,24 @@ VALUES (1, (EXTRACT(EPOCH FROM now()))::BIGINT)
 ON CONFLICT (version) DO NOTHING;
 "#;
 
+/// Schema v2 (P12.4): durable daemon `/run` `(session_id, turn_seq)`
+/// idempotency claims/results.
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS run_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_seq BIGINT NOT NULL CHECK (turn_seq > 0),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')),
+    result_json TEXT,
+    claimed_at BIGINT NOT NULL,
+    completed_at BIGINT,
+    PRIMARY KEY (session_id, turn_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_run_turns_status ON run_turns(status, claimed_at);
+INSERT INTO schema_migrations (version, applied_at)
+VALUES (2, (EXTRACT(EPOCH FROM now()))::BIGINT)
+ON CONFLICT (version) DO NOTHING;
+"#;
+
 type Job = Box<dyn FnOnce(&mut WorkerState) + Send>;
 
 pub struct PostgresStorage {
@@ -131,18 +150,55 @@ impl WorkerState {
             let client = self.client.as_mut().expect("client connected");
             f(client)
         };
-        if result.is_err() {
-            // A terminated backend can surface as "connection closed" while
-            // is_closed() is not yet set; drop the client so the next call
-            // reconnects. The failed statement itself is never retried.
+        // Only drop the client when the connection is actually unusable
+        // (transport/termination error or closed flag). Application and SQL
+        // errors (NotFound, InvalidInput, constraint violations) leave the
+        // healthy connection in place to avoid needless reconnects. The
+        // failed statement itself is never retried.
+        let connection_broken = result
+            .as_ref()
+            .err()
+            .is_some_and(StorageError::is_connection_error)
+            || self.client.as_ref().is_some_and(|c| c.is_closed());
+        if connection_broken {
             self.client = None;
         }
         result
     }
 }
 
+/// SQLSTATE classes/codes that mean the server connection went away rather
+/// than the statement/application being rejected.
+fn is_transport_sqlstate(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
+}
+
+fn error_chain_has_io(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = err.source();
+    while let Some(err) = source {
+        if err.is::<std::io::Error>() {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+/// Distinguish transport errors (drop + reconnect) from database/application
+/// errors (connection stays healthy).
+fn is_connection_error(e: &postgres::Error) -> bool {
+    if let Some(db) = e.as_db_error() {
+        return is_transport_sqlstate(db.code().code());
+    }
+    e.is_closed() || error_chain_has_io(e)
+}
+
 fn pg_err(e: postgres::Error) -> StorageError {
-    StorageError::Postgres(e.to_string())
+    if is_connection_error(&e) {
+        StorageError::PostgresTransport(e.to_string())
+    } else {
+        StorageError::Postgres(e.to_string())
+    }
 }
 
 fn client_config(database_url: &str) -> Result<postgres::Config> {
@@ -172,7 +228,8 @@ pub(crate) fn connect_client(database_url: &str) -> Result<postgres::Client> {
 }
 
 pub(crate) fn ensure_schema(client: &mut postgres::Client) -> Result<()> {
-    client.batch_execute(SCHEMA_V1).map_err(pg_err)
+    client.batch_execute(SCHEMA_V1).map_err(pg_err)?;
+    client.batch_execute(SCHEMA_V2).map_err(pg_err)
 }
 
 pub(crate) fn seed_profile(
@@ -906,6 +963,100 @@ impl Storage for PostgresStorage {
             })
         })
     }
+
+    fn claim_run_turn(&self, session_id: &str, turn_seq: i64, now_ts: i64) -> Result<RunTurnClaim> {
+        validate_turn_seq(turn_seq)?;
+        let session_id = session_id.to_string();
+        self.with_client(move |client| {
+            for _ in 0..3 {
+                let inserted = client
+                    .execute(
+                        "INSERT INTO run_turns (session_id, turn_seq, status, result_json, claimed_at)
+                         VALUES ($1, $2, 'pending', NULL, $3)
+                         ON CONFLICT (session_id, turn_seq) DO NOTHING",
+                        &[&session_id, &turn_seq, &now_ts],
+                    )
+                    .map_err(pg_err)?;
+                if inserted == 1 {
+                    return Ok(RunTurnClaim::Claimed);
+                }
+                let row = client
+                    .query_opt(
+                        "SELECT status, result_json, claimed_at FROM run_turns
+                         WHERE session_id = $1 AND turn_seq = $2",
+                        &[&session_id, &turn_seq],
+                    )
+                    .map_err(pg_err)?;
+                let Some(row) = row else {
+                    // Released between INSERT and SELECT; retry the claim.
+                    continue;
+                };
+                let status: String = row.get(0);
+                let result_json: Option<String> = row.get(1);
+                let claimed_at: i64 = row.get(2);
+                if status == "completed" {
+                    return parse_completed_result(&session_id, turn_seq, result_json);
+                }
+                if status == "pending" && is_stale(claimed_at, now_ts) {
+                    let reclaimed = client
+                        .execute(
+                            "UPDATE run_turns SET claimed_at = $3
+                             WHERE session_id = $1 AND turn_seq = $2
+                               AND status = 'pending' AND claimed_at = $4",
+                            &[&session_id, &turn_seq, &now_ts, &claimed_at],
+                        )
+                        .map_err(pg_err)?;
+                    if reclaimed == 1 {
+                        return Ok(RunTurnClaim::Claimed);
+                    }
+                }
+                return Ok(RunTurnClaim::InProgress);
+            }
+            Ok(RunTurnClaim::InProgress)
+        })
+    }
+
+    fn complete_run_turn(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+        result_json: &str,
+        now_ts: i64,
+    ) -> Result<()> {
+        validate_turn_seq(turn_seq)?;
+        let session_id = session_id.to_string();
+        let result_json = result_json.to_string();
+        self.with_client(move |client| {
+            let n = client
+                .execute(
+                    "UPDATE run_turns SET status = 'completed', result_json = $3, completed_at = $4
+                     WHERE session_id = $1 AND turn_seq = $2 AND status = 'pending'",
+                    &[&session_id, &turn_seq, &result_json, &now_ts],
+                )
+                .map_err(pg_err)?;
+            if n == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "pending run turn {session_id}/{turn_seq}"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn release_run_turn(&self, session_id: &str, turn_seq: i64) -> Result<()> {
+        validate_turn_seq(turn_seq)?;
+        let session_id = session_id.to_string();
+        self.with_client(move |client| {
+            client
+                .execute(
+                    "DELETE FROM run_turns
+                     WHERE session_id = $1 AND turn_seq = $2 AND status = 'pending'",
+                    &[&session_id, &turn_seq],
+                )
+                .map_err(pg_err)?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -933,5 +1084,49 @@ mod tests {
     fn client_config_rejects_malformed_url() {
         let err = client_config("not a postgres url").unwrap_err();
         assert!(err.to_string().contains("invalid connection URL"));
+    }
+
+    #[test]
+    fn transport_classification_distinguishes_connection_errors() {
+        assert!(is_transport_sqlstate("08006"));
+        assert!(is_transport_sqlstate("08003"));
+        assert!(is_transport_sqlstate("57P01"));
+        assert!(is_transport_sqlstate("57P03"));
+        assert!(!is_transport_sqlstate("23505")); // unique violation
+        assert!(!is_transport_sqlstate("42P01")); // undefined table
+        assert!(!is_transport_sqlstate("57014")); // statement timeout
+
+        #[derive(Debug)]
+        struct WrappedIo(std::io::Error);
+        impl std::fmt::Display for WrappedIo {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "wrapped: {}", self.0)
+            }
+        }
+        impl std::error::Error for WrappedIo {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        #[derive(Debug)]
+        struct AppError;
+        impl std::fmt::Display for AppError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "app error")
+            }
+        }
+        impl std::error::Error for AppError {}
+
+        let io_err = WrappedIo(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ));
+        assert!(error_chain_has_io(&io_err));
+        assert!(!error_chain_has_io(&AppError));
+
+        assert!(StorageError::PostgresTransport("closed".into()).is_connection_error());
+        assert!(!StorageError::Postgres("db error".into()).is_connection_error());
+        assert!(!StorageError::NotFound("x".into()).is_connection_error());
+        assert!(!StorageError::InvalidInput("x".into()).is_connection_error());
     }
 }

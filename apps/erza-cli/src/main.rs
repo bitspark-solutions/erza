@@ -7,8 +7,11 @@ use erza_agent::{
     discover_skills, erza_system_instructions, AgentError, AgentLoop, ContextBuilder,
 };
 use erza_core::{Config, StreamEvent};
-use erza_storage::{migrate_sqlite_to_postgres, PostgresStorage, SqliteStorage, Storage};
+use erza_storage::{
+    migrate_sqlite_to_postgres, PostgresStorage, RunTurnClaim, SqliteStorage, Storage,
+};
 use erza_tools::{default_registry, ToolContext};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -260,6 +263,23 @@ fn postgres_url_from(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Convert a raw `POSTGRES_URL` OS value to the connection string. Unset,
+/// empty, or whitespace-only values select SQLite; non-UTF-8 values fail
+/// naming the variable only (never echoing its value).
+fn postgres_url_from_os(value: Option<OsString>) -> Result<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let raw = raw
+        .into_string()
+        .map_err(|_| anyhow!("POSTGRES_URL is set but is not valid UTF-8"))?;
+    Ok(postgres_url_from(Some(&raw)))
+}
+
+fn postgres_url_from_env() -> Result<Option<String>> {
+    postgres_url_from_os(std::env::var_os("POSTGRES_URL"))
+}
+
 fn open_storage_with(cfg: &Config, postgres_url: Option<&str>) -> Result<Arc<dyn Storage>> {
     std::fs::create_dir_all(&cfg.runtime.data_dir)
         .with_context(|| format!("creating data dir {}", cfg.runtime.data_dir.display()))?;
@@ -275,8 +295,7 @@ fn open_storage_with(cfg: &Config, postgres_url: Option<&str>) -> Result<Arc<dyn
 }
 
 fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
-    let raw = std::env::var("POSTGRES_URL").ok();
-    let url = postgres_url_from(raw.as_deref());
+    let url = postgres_url_from_env()?;
     open_storage_with(cfg, url.as_deref())
 }
 
@@ -447,6 +466,16 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
     }
 }
 
+/// Human-readable database line for `erza init`: names the selected backend
+/// without printing `POSTGRES_URL`.
+fn database_descriptor(backend: &str, sqlite_path: &Path) -> String {
+    if backend == "postgres" {
+        "postgres (POSTGRES_URL)".to_string()
+    } else {
+        format!("sqlite ({})", sqlite_path.display())
+    }
+}
+
 fn cmd_init(data_dir: Option<PathBuf>) -> Result<()> {
     let data_dir = data_dir.unwrap_or_else(Config::default_data_dir);
     let cfg = Config::default_for(data_dir.clone());
@@ -467,12 +496,15 @@ fn cmd_init(data_dir: Option<PathBuf>) -> Result<()> {
         std::fs::write(&cfg_path, cfg.to_toml().map_err(|e| anyhow!(e))?)?;
     }
     // Database + profile seed
-    let _storage = open_storage(&cfg)?;
+    let storage = open_storage(&cfg)?;
     println!("Erza profile initialised.");
     println!("  data dir : {}", data_dir.display());
     println!("  config   : {}", cfg_path.display());
     println!("  workspace: {}", cfg.runtime.workspace.display());
-    println!("  database : {}", cfg.database_path().display());
+    println!(
+        "  database : {}",
+        database_descriptor(storage.backend_name(), &cfg.database_path())
+    );
     println!(
         "Next: set {} in your environment, then run `erza doctor`.",
         cfg.provider.api_key_env
@@ -791,6 +823,15 @@ struct DaemonState {
 struct RunRequest {
     session_id: Option<String>,
     prompt: String,
+    /// Optional P12.4 idempotency key (activity attempt turn number).
+    turn_seq: Option<i64>,
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 type ApiResult = (
@@ -933,16 +974,22 @@ async fn run_prompt_handler(
             "prompt exceeds daemon_max_prompt_chars",
         );
     }
-    // Phase 9 hardening: reject (429) rather than queue unbounded runs.
-    let _run_permit = match s.run_semaphore.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    // P12.4: turn_seq idempotency requires an existing session id and a
+    // positive sequence number.
+    if let Some(turn_seq) = req.turn_seq {
+        if turn_seq <= 0 {
             return json_err(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                "too many concurrent runs",
-            )
+                axum::http::StatusCode::BAD_REQUEST,
+                "turn_seq must be greater than 0",
+            );
         }
-    };
+        if req.session_id.is_none() {
+            return json_err(
+                axum::http::StatusCode::BAD_REQUEST,
+                "session_id is required when turn_seq is set",
+            );
+        }
+    }
     let session_id = match req.session_id {
         Some(id) => match s.storage.session_exists(&id) {
             Ok(true) => id,
@@ -967,15 +1014,48 @@ async fn run_prompt_handler(
             }
         }
     };
+    let turn_key = req.turn_seq.map(|seq| (session_id.clone(), seq));
+    if let Some((sid, seq)) = &turn_key {
+        match s.storage.claim_run_turn(sid, *seq, unix_now_secs()) {
+            Ok(RunTurnClaim::Claimed) => {}
+            Ok(RunTurnClaim::Completed(result)) => {
+                return (axum::http::StatusCode::OK, axum::response::Json(result));
+            }
+            Ok(RunTurnClaim::InProgress) => {
+                return json_err(
+                    axum::http::StatusCode::CONFLICT,
+                    "run already in progress for this session_id and turn_seq",
+                );
+            }
+            Err(e) => {
+                return json_err(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    &e.to_string(),
+                );
+            }
+        }
+    }
+    // Phase 9 hardening: reject (429) rather than queue unbounded runs.
+    let _run_permit = match s.run_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            if let Some((sid, seq)) = &turn_key {
+                let _ = s.storage.release_run_turn(sid, *seq);
+            }
+            return json_err(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent runs",
+            );
+        }
+    };
     let cancel = s.cancel_rx.clone();
     match s
         .agent
         .run_turn(&session_id, &req.prompt, None, Some(cancel))
         .await
     {
-        Ok(out) => (
-            axum::http::StatusCode::OK,
-            axum::response::Json(serde_json::json!({
+        Ok(out) => {
+            let response = serde_json::json!({
                 "session_id": session_id,
                 "final_text": out.final_text,
                 "turns_used": out.turns_used,
@@ -985,16 +1065,38 @@ async fn run_prompt_handler(
                     "completion_tokens": out.usage.completion_tokens,
                     "total_tokens": out.usage.total_tokens,
                 },
-            })),
-        ),
-        Err(AgentError::Cancelled) => json_err(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "run cancelled (daemon shutting down)",
-        ),
-        Err(e) => json_err(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            &e.to_string(),
-        ),
+            });
+            if let Some((sid, seq)) = &turn_key {
+                if let Err(e) =
+                    s.storage
+                        .complete_run_turn(sid, *seq, &response.to_string(), unix_now_secs())
+                {
+                    return json_err(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("recording turn result: {e}"),
+                    );
+                }
+            }
+            (axum::http::StatusCode::OK, axum::response::Json(response))
+        }
+        Err(AgentError::Cancelled) => {
+            if let Some((sid, seq)) = &turn_key {
+                let _ = s.storage.release_run_turn(sid, *seq);
+            }
+            json_err(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "run cancelled (daemon shutting down)",
+            )
+        }
+        Err(e) => {
+            if let Some((sid, seq)) = &turn_key {
+                let _ = s.storage.release_run_turn(sid, *seq);
+            }
+            json_err(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                &e.to_string(),
+            )
+        }
     }
 }
 
@@ -1551,9 +1653,7 @@ fn cmd_schedule(config_path: Option<&Path>, action: ScheduleAction) -> Result<()
 fn cmd_storage(config_path: Option<&Path>, action: StorageAction) -> Result<()> {
     match action {
         StorageAction::Migrate { sqlite } => {
-            let raw = std::env::var("POSTGRES_URL").ok();
-            let url = postgres_url_from(raw.as_deref())
-                .ok_or_else(|| anyhow!("POSTGRES_URL is not set"))?;
+            let url = postgres_url_from_env()?.ok_or_else(|| anyhow!("POSTGRES_URL is not set"))?;
             let cfg = load_config(config_path)?;
             let path = sqlite.unwrap_or_else(|| cfg.database_path());
             let report = migrate_sqlite_to_postgres(&path, &url)
@@ -1661,6 +1761,55 @@ mod tests {
         let cfg = temp_cfg();
         let storage = open_storage_with(&cfg, None).unwrap();
         assert_eq!(storage.backend_name(), "sqlite");
+    }
+
+    #[cfg(unix)]
+    fn non_utf8_os_string() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'p', 0xff, 0xfe])
+    }
+
+    #[cfg(windows)]
+    fn non_utf8_os_string() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xD800])
+    }
+
+    #[test]
+    fn postgres_url_from_os_handles_unicode_and_empty() {
+        assert_eq!(postgres_url_from_os(None).unwrap(), None);
+        assert_eq!(
+            postgres_url_from_os(Some(OsString::from("   "))).unwrap(),
+            None
+        );
+        assert_eq!(
+            postgres_url_from_os(Some(OsString::from(" postgres://localhost/erza "))).unwrap(),
+            Some("postgres://localhost/erza".to_string())
+        );
+    }
+
+    #[test]
+    fn postgres_url_from_os_rejects_non_utf8_naming_variable() {
+        let err = postgres_url_from_os(Some(non_utf8_os_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("POSTGRES_URL"), "err: {err}");
+        assert!(err.contains("UTF-8"), "err: {err}");
+    }
+
+    #[test]
+    fn database_descriptor_reports_selected_backend() {
+        let cfg = temp_cfg();
+        assert_eq!(
+            database_descriptor("postgres", &cfg.database_path()),
+            "postgres (POSTGRES_URL)"
+        );
+        let sqlite = database_descriptor("sqlite", &cfg.database_path());
+        assert!(sqlite.starts_with("sqlite ("), "sqlite: {sqlite}");
+        assert!(
+            sqlite.contains(&cfg.database_path().display().to_string()),
+            "sqlite: {sqlite}"
+        );
     }
 
     #[test]

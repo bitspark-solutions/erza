@@ -36,6 +36,14 @@ fn sqlite_count(conn: &Connection, sql: &str) -> Result<i64> {
     conn.query_row(sql, [], |r| r.get(0)).map_err(sqlite_err)
 }
 
+fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let count = sqlite_count(
+        conn,
+        &format!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
+    )?;
+    Ok(count > 0)
+}
+
 fn run_preflight(conn: &Connection) -> Result<()> {
     let mut issues: Vec<String> = Vec::new();
     let duplicates = sqlite_count(
@@ -98,6 +106,18 @@ fn run_preflight(conn: &Connection) -> Result<()> {
         let count = sqlite_count(conn, sql)?;
         if count > 0 {
             issues.push(format!("orphan {label}: {count}"));
+        }
+    }
+    // run_turns is new in schema v2; older SQLite sources may not have it.
+    if sqlite_table_exists(conn, "run_turns")? {
+        let count = sqlite_count(
+            conn,
+            "SELECT COUNT(*) FROM run_turns r
+             LEFT JOIN sessions s ON s.id = r.session_id
+             WHERE s.id IS NULL",
+        )?;
+        if count > 0 {
+            issues.push(format!("orphan run_turns -> sessions: {count}"));
         }
     }
     if !issues.is_empty() {
@@ -172,6 +192,61 @@ fn copy_sessions(conn: &Connection, tx: &mut postgres::Transaction<'_>) -> Resul
     }
     Ok(TableMigration {
         table: "sessions",
+        source: rows.len() as i64,
+        inserted,
+        target: 0,
+    })
+}
+
+fn copy_run_turns(conn: &Connection, tx: &mut postgres::Transaction<'_>) -> Result<TableMigration> {
+    if !sqlite_table_exists(conn, "run_turns")? {
+        return Ok(TableMigration {
+            table: "run_turns",
+            source: 0,
+            inserted: 0,
+            target: 0,
+        });
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, turn_seq, status, result_json, claimed_at, completed_at
+             FROM run_turns",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })
+        .map_err(sqlite_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
+    let mut inserted = 0u64;
+    for (session_id, turn_seq, status, result_json, claimed_at, completed_at) in &rows {
+        inserted += tx
+            .execute(
+                "INSERT INTO run_turns (session_id, turn_seq, status, result_json, claimed_at, completed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    session_id,
+                    turn_seq,
+                    status,
+                    result_json,
+                    claimed_at,
+                    completed_at,
+                ],
+            )
+            .map_err(pg_err)?;
+    }
+    Ok(TableMigration {
+        table: "run_turns",
         source: rows.len() as i64,
         inserted,
         target: 0,
@@ -563,6 +638,7 @@ fn migrate_on_thread(sqlite_path: &Path, database_url: &str) -> Result<Migration
     let mut tables = vec![
         copy_profiles(&conn, &mut tx)?,
         copy_sessions(&conn, &mut tx)?,
+        copy_run_turns(&conn, &mut tx)?,
         copy_messages(&conn, &mut tx)?,
         copy_tool_calls(&conn, &mut tx)?,
         copy_usage_records(&conn, &mut tx)?,
