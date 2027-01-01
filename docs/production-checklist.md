@@ -1,12 +1,13 @@
 # Production checklist — resource activation
 
 This document covers **resource activation and role decisions**, not all
-remaining code work. The Erza core runtime is implemented for Phases 0–9 and
-13; Phases 3, 7, 10, and 11 have documented code gaps, and Phase 12 scale-out
-is in progress (see `docs/roadmap.md`). In particular, Phase 10 live
-integrations require implementing the actual send path before endpoints/tokens
-can activate them; check items off in order and pair them with the roadmap
-work items.
+remaining code work. The Erza core runtime is implemented for Phases 0–6, 8–10,
+and 13; Phase 7 has documented residual hardening gaps, Phase 11 remains
+trigger/owner-scoped, and Phase 12 scale-out is in progress (see
+`docs/roadmap.md`). The Phase 10 live send path (`erza collab send`) is now
+implemented and tested locally; endpoints/tokens + `dry_run = false` are now
+sufficient to activate it. Check items off in order and pair them with the
+roadmap work items.
 
 > **Security rule for this whole list:** never paste real secrets (API keys,
 > tokens, passwords, private keys) into chat, git, or logs. Put values
@@ -116,15 +117,14 @@ sudo systemctl daemon-reload && sudo systemctl enable --now erza-docker
 (from the VPS) returns ok with limits reported, and `journalctl -u
 erza-docker` shows clean startup/shutdown.
 
-## 3. Phase 10 live integrations — **not config-only** (send path missing)
+## 3. Phase 10 live integrations — ready for resources (code complete)
 
-Only the local-first pieces exist (`docs/architecture/collaboration.md`):
-outbox lifecycle events dispatch to file/HTTPS, and planners for
-Sana/ClickUp/GitHub produce dry-run payloads (`erza collab plan` always prints
-`planned_not_sent: true`). `[collab]` endpoints/tokens/dry_run are validated
-but no code sends Sana/ClickUp/GitHub request payloads, and the "CI
-verification" scope is absent. **Implement the live send path (code) plus
-tests before activation can work.** Resources still needed once code lands:
+The transport is implemented and tested locally (`docs/architecture/collaboration.md`):
+outbox lifecycle events dispatch to file/HTTPS-or-loopback HTTP (auth,
+attempt tracking, 5-try dead-letter), `erza collab plan` is the dry-run
+preview, and `erza collab send <sana|clickup|github> ...` POSTs the planned
+JSON request with bearer auth when `collab.dry_run = false`. Live activation
+needs the resources below (plus `dry_run = false`):
 
 | Integration | Needed | Secret env var |
 |---|---|---|
@@ -136,8 +136,9 @@ tests before activation can work.** Resources still needed once code lands:
 Then set endpoints + `dry_run = false`, and:
 
 ```bash
-erza collab plan sana "Title" --description "…" --criterion "…"   # dry-run preview
-erza events dispatch --url <endpoint>                              # live, bearer from token env
+erza collab plan sana "Title" --description "…" --criterion "…"   # dry-run preview (never sends)
+erza collab send sana "Title" --description "…" --criterion "…"   # live POST, bearer from token env
+erza events dispatch --url <endpoint>                              # live outbox event POST
 erza events list --pending                                         # verify drained / dead-letters
 ```
 
@@ -175,6 +176,13 @@ Loss of both = re-create provider keys; no other state depends on them.
 
 ## 6. Activation verification sequence (after items above)
 
+For Phase 10 once endpoints/tokens are set: `erza collab plan <kind> ...`
+must print `planned_not_sent: true` (always dry-run), then
+`erza collab send <kind> ...` must print `sent: true` with the receiver's 2xx
+status; verify `erza events dispatch --url ...` drains outbox events and
+dead-letters failing ones after 5 attempts (`erza events list --pending`).
+
+
 1. ✅ `erza doctor` — credentials PASS locally and on VPS (via launcher)
 2. ✅ Live prompts local (identity + tool call, 2026-12-15); live `/run`
    tool prompt on VPS (2026-12-15, free Nemotron: `tool_calls_made=7`)
@@ -185,7 +193,7 @@ Loss of both = re-create provider keys; no other state depends on them.
 5. ✅ Scheduler (2026-12-15): 60s test job `sched-smoke` ran via daemon
    tick (`scheduled run completed`, session `e81e1fb0-…`, sessions 2→3,
    +1,057 tokens); test job deleted afterwards — no schedules at rest
-6. ⏳ Phase 10: `collab plan` dry-run → live dispatch → receiver confirms receipt
+6. ⏳ Phase 10: `collab plan` dry-run → `collab send` live dispatch + outbox dispatch → receiver confirms receipt
 7. ✅ Restart VPS service (2026-12-15 model switch): restart succeeded,
    service `active`, `doctor` all-pass, live `/run` 200 after restart
 

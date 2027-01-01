@@ -1,6 +1,6 @@
 # Erza scale-out plan — Kubernetes + Tilt + Temporal (+ Kafka, Qdrant, Mem0, Graphify)
 
-Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21); P12.1 daemon-only dev loop done (2026-12-31); P12.2 manifests/pinned-image render ready but cluster apply pending/unverified; P12.3 storage layer done, cluster rollout pending; P12.4 Go worker fixed, tested, CI-wired, and locally verified (2027-01-01); P12.5–P12.9 not started.**
+Status: **Adopted (owner direction, 2026-12-15); P12.0 containerize done (2026-12-21); P12.1 daemon-only dev loop done (2026-12-31); P12.2 manifests/pinned-image render ready but cluster apply pending/unverified; P12.3 storage layer + review minors done, cluster rollout/workspace sharing/TLS pending; P12.4 Go worker fixed, tested, CI-wired, locally verified, and extended with daemon `turn_seq` idempotency + continue-as-new (2027-01-01); P12.5–P12.9 not started.**
 This plan supersedes the "defer until trigger" posture of ADR-0006 in one
 respect: the owner has now explicitly directed adoption of Temporal,
 Kafka, Qdrant, Mem0, and Graphify as part of scaling Erza out. Adoption
@@ -123,11 +123,19 @@ bridge networking cannot route between new containers, verification used
 host-network containers; `docker compose config` rendered valid, but the
 committed compose inter-container path was not verified end-to-end here.
 
-**Residuals before P12.5:** daemon `POST /run` has no `turn_seq` idempotency
-(an activity retry after a mid-turn crash can double-append a message);
-ChatWorkflow has no continue-as-new history bound; normal-Docker compose e2e
-remains to be run in CI/another host. Option A (native Rust SDK) remains
-pending per ADR-0009.
+**Follow-ups completed (2027-01-01):** daemon `POST /run` now accepts optional
+`turn_seq` with atomic `run_turns` claims/results (SQLite+Postgres schema v2,
+migration support): repeated `(session_id, turn_seq)` replays the stored
+response without appending messages, concurrent duplicates get 409, failed
+turns release the claim, pending claims expire after 3600s. `RunTurn` sends
+`turn_seq`. ChatWorkflow now continues-as-new after 100 turns carrying
+`Turns`/`LastTurnSeq`/`LastPrompt`/`LastResult` and is covered by a Temporal
+test-suite continuation test.
+
+**Residuals before P12.5:** normal-Docker compose inter-container e2e still
+needs to run in CI/another host (host network was used locally because this
+environment's Docker bridge could not route between new containers). Option A
+(native Rust SDK) remains pending per ADR-0009.
 
 **Artifacts:**
 - `deploy/temporal/docker-compose.yml` — Temporal + Postgres + UI (pattern from temporal-pipeline).
@@ -338,8 +346,8 @@ restarts and observable in Temporal UI, instead of the daemon tick.
 | P12.0 | Containerize: Dockerfile + GHCR image in CI | Image runs daemon locally; parity check vs systemd binary (by construction: same binary) — ✅ done (2026-12-21); VPS container redeploy via `scripts/deploy-docker.sh` (2026-12-22) |
 | P12.1 | Tilt + kind local dev loop | `tilt up` → dev loop: `Tiltfile` + `docker-compose.yml` overlay, daemon only (loopback bind + token auth preserved; access via `docker exec`) — ✅ done (2026-12-31); kind parity / full stack pending P12.2+ |
 | P12.2 | Kustomize manifests; k3s staging namespace on VPS (SQLite PVC, 1 replica) | 🔶 Manifests + pinned overlay images + Kustomize render/CI check done (2027-01-01); cluster apply/rollout/exec `/health` pending/unverified (owner cluster access needed) |
-| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 🔶 Storage layer shipped (2027-01-01): sync `Storage` trait + `SqliteStorage`/`PostgresStorage` selected by `POSTGRES_URL`, atomic schedule claims, explicit `erza storage migrate` with preflight, Postgres CI tests, and opt-in `deploy/k8s/components/postgres-storage` RollingUpdate/PDB component. Cluster rollout pending a Postgres endpoint/Secret (`erza-postgres-url`); workspace sharing, TLS follow-up, and deferred review minors remain open; see `docs/architecture/persistence.md` |
-| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ✅ Go worker repaired/tested/CI-wired and locally verified (2027-01-01): ChatWorkflow signal→run→query, duplicate ignored, Cancel, survives worker restart. Residuals: daemon-side `turn_seq` idempotency, continue-as-new bound, compose inter-container e2e on normal Docker; Rust (Option A) pending (ADR-0009) |
+| P12.3 | State externalization: Postgres storage backend; workspace to PVC/shared store | 🔶 Storage layer + review minors done (2027-01-01): sync `Storage` trait + `SqliteStorage`/`PostgresStorage` selected by `POSTGRES_URL`, atomic schedule claims, explicit `erza storage migrate` with preflight, Postgres CI tests, reconnect classification, non-UTF-8 URL fail-fast, init backend output, RWO caveat docs, and opt-in `deploy/k8s/components/postgres-storage` RollingUpdate/PDB component. Cluster rollout pending a Postgres endpoint/Secret (`erza-postgres-url`); workspace sharing and a verified TLS connector remain open; see `docs/architecture/persistence.md` |
+| P12.4 | Temporal dev (compose) + SDK spike (Rust vs Go bridge) | ✅ Go worker repaired/tested/CI-wired and locally verified (2027-01-01): ChatWorkflow signal→run→query, duplicate ignored, Cancel, survives worker restart; daemon `turn_seq` idempotency (storage schema v2) and ChatWorkflow continue-as-new (state carry-over test) now implemented. Residual: compose inter-container e2e on normal Docker; Rust (Option A) pending (ADR-0009) |
 | P12.5 | Temporal on k8s; ChatWorkflow production (shadow → cutover); schedules → Temporal Schedules | Chats durable across deploys/restarts; UI-visible runs |
 | P12.6 | TaskWorkflow + live Sana handoff (needs Phase 10 endpoint) | One real handoff completes durably end-to-end |
 | P12.7 | Kafka relay + consumers; Qdrant hybrid memory; Mem0 extraction (gated per tech) | Vector recall beats keyword-only on measured queries |
@@ -398,19 +406,21 @@ measured with `free -m`/load at each phase.
 4. **P12.3 storage layer:** ✅ done (2027-01-01): `Storage` trait,
    `SqliteStorage` default, `PostgresStorage` selected by `POSTGRES_URL`
    (fail-fast, no silent fallback), atomic schedule claims, `erza storage
-   migrate` with preflight/verification, Postgres CI service tests, and the
-   opt-in `deploy/k8s/components/postgres-storage` component for
-   RollingUpdate/PDB. **Cluster rollout pending** a Postgres endpoint + Secret
-   `erza-postgres-url`; workspace sharing, TLS follow-up, and review minors
-   remain pending.
+   migrate` with preflight/verification, Postgres CI service tests, review
+   minors (reconnect classification, non-UTF-8 URL fail-fast, init backend
+   output, RWO caveat docs, test gaps), `run_turns` schema v2, and the opt-in
+   `deploy/k8s/components/postgres-storage` component for RollingUpdate/PDB.
+   **Cluster rollout pending** a Postgres endpoint + Secret
+   `erza-postgres-url`; workspace sharing and a verified TLS connector remain
+   pending.
 5. **P12.4 Temporal Go worker:** ✅ fixed/tested/CI-wired/locally verified
    (2027-01-01): compile defects fixed, workflow/activity tests added, all
    `cmd` binaries built by the Dockerfile, CI `go-worker` job added,
    ChatWorkflow signal→run→query + duplicate ignore + Cancel + worker-restart
-   durability verified locally (host-network containers; see P12.4 status).
-   Residuals: daemon `/run` `turn_seq` idempotency and continue-as-new bound
-   must land before production P12.5; Option A native Rust SDK remains pending
-   (ADR-0009).
+   durability verified locally (host-network containers; see P12.4 status);
+   daemon `turn_seq` idempotency and ChatWorkflow continue-as-new now landed.
+   Residual: compose inter-container e2e on normal Docker; Option A native
+   Rust SDK remains pending (ADR-0009).
 6. **P12.5+:** Temporal on k8s/production ChatWorkflow and schedules, then
    TaskWorkflow + Sana handoff, Kafka/Qdrant/Mem0, Graphify, hardening per
    their gates. VPS capacity decision (§12) and cluster/endpoint resources are

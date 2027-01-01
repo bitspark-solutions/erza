@@ -39,10 +39,15 @@ Option A (native Rust) is recorded as a pending optimization. When the Rust Temp
 
 - **Positive:** Working, tested prototype; leverages proven Go Temporal SDK patterns; no changes to Erza's Rust core needed for P12.4; workflow state durable in Temporal PostgreSQL. Verified locally: duplicate signals ignored, worker restart preserves turns, Cancel completes the workflow.
 - **Trade-off:** One additional small service (Go worker) runs alongside the Erza binary; Go module/Dockerfile add repo surface; the Erza binary does not embed the Temporal SDK (Option A deferred).
-- **Known residuals before production P12.5:** `POST /run` does not accept
-  `turn_seq`, so an activity retry after a crash mid-turn can double-append a
-  user message; ChatWorkflow has no continue-as-new history bound; normal
-  Docker compose inter-container end-to-end verification remains open.
+- **Production follow-ups landed (2027-01-01):** `POST /run` now supports
+  optional `turn_seq` idempotency (atomic `run_turns` claims/results in SQLite
+  and Postgres, schema v2, replay across restarts, failed turns release the
+  claim) and `RunTurn` sends `turn_seq`; ChatWorkflow continues-as-new after
+  100 turns carrying durable state, covered by Temporal test-suite tests.
+- **Known residual:** normal Docker compose inter-container end-to-end
+  verification remains open (local verification used host-network containers
+  because this environment's Docker bridge could not route between new
+  containers).
 
 ## History
 
@@ -52,3 +57,6 @@ Option A (native Rust) is recorded as a pending optimization. When the Rust Temp
   Temporal stack verification completed (signal→run→query, duplicate ignore,
   Cancel, worker restart); compose networking caveat and P12.5 residuals
   recorded. Option A remains pending.
+- 2027-01-01 (follow-up): daemon `turn_seq` idempotency and ChatWorkflow
+  continue-as-new bound implemented and tested; only normal-Docker compose
+  inter-container e2e remains open.
