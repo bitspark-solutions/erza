@@ -215,6 +215,93 @@ fn audit_list_and_prune_cli() {
 }
 
 #[test]
+fn delegate_task_runs_child_session() {
+    let (data_dir, config) = init_data_dir("subagent-e2e");
+    let mock = [("ERZA_PROVIDER_NAME", "mock")];
+    let sid = run_ok(&["session", "create", "--title", "parent"], &config, &mock)
+        .trim()
+        .to_string();
+
+    let out = run_ok(
+        &[
+            "run",
+            "--no-stream",
+            "--session",
+            &sid,
+            "--prompt",
+            "DELEGATE_DEMO please delegate",
+        ],
+        &config,
+        &mock,
+    );
+    assert!(
+        out.contains("tool result: subagent completed (session "),
+        "run output:\n{out}"
+    );
+
+    let tools = run_ok(&["tools", "list"], &config, &mock);
+    assert!(tools.contains("delegate_task"), "tools output:\n{tools}");
+
+    let list = run_ok(&["session", "list"], &config, &mock);
+    let child_line = list
+        .lines()
+        .find(|l| l.contains("subagent: echo child task"))
+        .unwrap_or_else(|| panic!("child session missing from list:\n{list}"));
+    let child_id = child_line
+        .split_whitespace()
+        .next()
+        .expect("session id")
+        .to_string();
+    let child_shown = run_ok(&["session", "show", &child_id], &config, &mock);
+    assert!(
+        child_shown.contains("echo child task"),
+        "child transcript:\n{child_shown}"
+    );
+    assert!(
+        child_shown.contains("echo: echo child task"),
+        "child transcript:\n{child_shown}"
+    );
+    assert!(
+        !child_shown.contains("DELEGATE_DEMO"),
+        "child must not see parent prompt:\n{child_shown}"
+    );
+
+    let parent_shown = run_ok(&["session", "show", &sid], &config, &mock);
+    assert!(
+        parent_shown.contains("subagent completed (session "),
+        "parent transcript:\n{parent_shown}"
+    );
+    assert!(
+        parent_shown.contains("echo: echo child task"),
+        "parent transcript should contain child summary:\n{parent_shown}"
+    );
+
+    let audit = run_ok(
+        &[
+            "audit",
+            "list",
+            "--event-type",
+            "subagent.complete",
+            "--json",
+        ],
+        &config,
+        &mock,
+    );
+    let rows: serde_json::Value = serde_json::from_str(audit.trim()).expect("audit json");
+    let row = rows
+        .as_array()
+        .and_then(|a| a.first())
+        .unwrap_or_else(|| panic!("missing subagent.complete audit row:\n{audit}"));
+    assert_eq!(row["session_id"].as_str(), Some(child_id.as_str()));
+    assert_eq!(
+        row["detail"]["child_session_id"].as_str(),
+        Some(child_id.as_str())
+    );
+    assert_eq!(row["detail"]["error"], serde_json::json!(false));
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn storage_migrate_unreachable_postgres_fails_without_panic() {
     let (data_dir, config) = init_data_dir("migrate-unreachable");
     let out = erza()

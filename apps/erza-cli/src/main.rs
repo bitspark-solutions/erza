@@ -8,7 +8,8 @@ use approvals::{ApprovalQueue, QueueApprover};
 use axum::response::IntoResponse;
 use clap::{Parser, Subcommand};
 use erza_agent::{
-    discover_skills, erza_system_instructions, AgentError, AgentLoop, ContextBuilder,
+    discover_skills, erza_system_instructions, AgentError, AgentLoop, AgentSubagentRunner,
+    ContextBuilder, SubagentOptions,
 };
 use erza_core::{Config, StreamEvent};
 use erza_storage::{
@@ -339,6 +340,7 @@ fn base_tool_context(cfg: &Config) -> ToolContext {
             cfg.runtime.denied_tools.clone(),
         )
         .with_sandbox(sandbox)
+        .with_subagent_available(true)
 }
 
 struct StdinApprover;
@@ -418,6 +420,37 @@ fn build_agent_with_tool_context(
         .map(|s| format!("{}: {}", s.name, s.description))
         .collect();
     let ctx = ContextBuilder::new(system, skills_index, cfg.runtime.context_token_budget);
+    let memory_search_mode = cfg.runtime.memory_search_mode.clone();
+    let prompt_cache_key = if cfg.provider.prompt_caching {
+        Some(format!("erza-{}", cfg.agent.profile_id))
+    } else {
+        None
+    };
+    let subagent_runner = Arc::new(AgentSubagentRunner::new(
+        provider.clone(),
+        registry.clone(),
+        storage.clone(),
+        ctx.clone(),
+        tool_ctx.clone(),
+        SubagentOptions {
+            profile_id: cfg.agent.profile_id.clone(),
+            max_turns: cfg
+                .runtime
+                .subagent_max_turns
+                .min(cfg.runtime.max_turns)
+                .max(1),
+            max_tool_calls: cfg
+                .runtime
+                .subagent_max_tool_calls
+                .min(cfg.runtime.max_tool_calls_per_turn)
+                .max(1),
+            max_tokens: cfg.provider.max_tokens,
+            temperature: cfg.provider.temperature,
+            memory_search_mode: memory_search_mode.clone(),
+            prompt_cache_key: prompt_cache_key.clone(),
+        },
+    ));
+    let tool_ctx = tool_ctx.with_subagent_runner(subagent_runner);
     let mut agent = AgentLoop::new(
         provider,
         registry,
@@ -431,10 +464,8 @@ fn build_agent_with_tool_context(
         cfg.provider.max_tokens,
         cfg.provider.temperature,
     );
-    agent.set_memory_search_mode(cfg.runtime.memory_search_mode.clone());
-    if cfg.provider.prompt_caching {
-        agent.set_prompt_cache_key(Some(format!("erza-{}", cfg.agent.profile_id)));
-    }
+    agent.set_memory_search_mode(memory_search_mode);
+    agent.set_prompt_cache_key(prompt_cache_key);
     Ok(agent)
 }
 

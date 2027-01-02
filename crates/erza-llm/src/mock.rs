@@ -107,7 +107,8 @@ impl LlmProvider for MockProvider {
 /// - If the last user message contains `TOOL_DEMO` and no tool result exists yet,
 ///   emits a `list_directory` call for ".".
 /// - `WRITE_DEMO` -> `write_file` (scenario-output.txt); `SHELL_DEMO` ->
-///   `run_command` whoami (Phase 8 dry-run scenarios).
+///   `run_command` whoami (Phase 8 dry-run scenarios); `DELEGATE_DEMO` ->
+///   `delegate_task` for "echo child task" with no child tools (Phase 11).
 /// - After a tool result, replies with its first line.
 /// - Otherwise echoes the last user message.
 pub struct EchoMock {
@@ -157,6 +158,15 @@ impl LlmProvider for EchoMock {
             .find(|m| m.role == Role::User)
             .and_then(|m| m.content.clone())
             .unwrap_or_default();
+        if last_user.contains("DELEGATE_DEMO") && !has_tool_result {
+            return Ok(MockProvider::tool_call_response(
+                "delegate_task",
+                serde_json::json!({
+                    "task": "echo child task",
+                    "allowed_tools": [],
+                }),
+            ));
+        }
         if last_user.contains("WRITE_DEMO") && !has_tool_result {
             return Ok(MockProvider::tool_call_response(
                 "write_file",
