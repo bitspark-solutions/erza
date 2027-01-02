@@ -169,6 +169,52 @@ fn init_data_dir(tag: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn audit_list_and_prune_cli() {
+    let (data_dir, config) = init_data_dir("audit-cli");
+    let mock = [("ERZA_PROVIDER_NAME", "mock")];
+    let sid = run_ok(&["session", "create", "--title", "audit"], &config, &mock)
+        .trim()
+        .to_string();
+    let _ = run_ok(
+        &[
+            "run",
+            "--no-stream",
+            "--session",
+            &sid,
+            "--prompt",
+            "TOOL_DEMO audit me",
+        ],
+        &config,
+        &mock,
+    );
+
+    let out = run_ok(&["audit", "list", "--json"], &config, &mock);
+    let rows: serde_json::Value = serde_json::from_str(out.trim()).expect("audit json");
+    let arr = rows.as_array().expect("audit array");
+    assert!(!arr.is_empty(), "expected audit rows: {out}");
+    let tool_call = arr
+        .iter()
+        .find(|r| r["event_type"].as_str() == Some("tool.call"))
+        .expect("tool.call audit row");
+    assert_eq!(tool_call["tool_name"].as_str(), Some("list_directory"));
+    assert_eq!(tool_call["session_id"].as_str(), Some(sid.as_str()));
+
+    let pruned = run_ok(
+        &["audit", "prune", "--older-than-days", "0"],
+        &config,
+        &mock,
+    );
+    assert!(pruned.contains("pruned"), "prune output:\n{pruned}");
+    let out = run_ok(&["audit", "list", "--json"], &config, &mock);
+    let rows: serde_json::Value = serde_json::from_str(out.trim()).expect("audit json");
+    assert!(
+        rows.as_array().is_some_and(|a| a.is_empty()),
+        "prune should remove rows: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn storage_migrate_unreachable_postgres_fails_without_panic() {
     let (data_dir, config) = init_data_dir("migrate-unreachable");
     let out = erza()

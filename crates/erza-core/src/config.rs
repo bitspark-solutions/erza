@@ -100,6 +100,15 @@ pub struct RuntimeConfig {
     /// Per-profile tool denylist (Phase 7). Always wins over `allowed_tools`.
     #[serde(default)]
     pub denied_tools: Vec<String>,
+    /// Audit-log retention in days (Phase 7): daemon prunes `audit_log` rows
+    /// older than this on startup and at most once per 24h. CLI `erza audit
+    /// prune` is explicit. Must be >= 1.
+    #[serde(default = "default_audit_retention_days")]
+    pub audit_retention_days: u64,
+}
+
+fn default_audit_retention_days() -> u64 {
+    90
 }
 
 fn default_memory_mode() -> String {
@@ -272,6 +281,7 @@ impl Config {
                 daemon_max_concurrent_runs: default_daemon_max_concurrent(),
                 allowed_tools: Vec::new(),
                 denied_tools: Vec::new(),
+                audit_retention_days: default_audit_retention_days(),
             },
             logging: LoggingConfig::default(),
             collab: CollabConfig::default(),
@@ -407,6 +417,11 @@ impl Config {
                 )));
             }
         }
+        if self.runtime.audit_retention_days == 0 {
+            return Err(CoreError::Config(
+                "runtime.audit_retention_days must be >= 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -445,7 +460,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -459,6 +474,7 @@ impl Config {
             self.runtime.approval_mode,
             self.runtime.allowed_tools.join(","),
             self.runtime.denied_tools.join(","),
+            self.runtime.audit_retention_days,
             self.runtime.daemon_addr,
             self.daemon_token().is_some(),
             self.runtime.daemon_max_body_bytes,
@@ -569,6 +585,36 @@ mod tests {
 
         cfg.runtime.denied_tools = vec![];
         cfg.validate().expect("empty policy is valid");
+    }
+
+    #[test]
+    fn audit_retention_defaults_parses_and_validates() {
+        let minimal = r#"
+            [agent]
+            name = "Erza"
+            profile_id = "erza"
+            [provider]
+            name = "mock"
+            base_url = ""
+            model = "mock-model"
+            [runtime]
+            data_dir = "data"
+            workspace = "ws"
+        "#;
+        let cfg: Config = toml::from_str(minimal).expect("parse minimal");
+        assert_eq!(cfg.runtime.audit_retention_days, 90);
+
+        let custom = minimal.replace(
+            "workspace = \"ws\"",
+            "workspace = \"ws\"\naudit_retention_days = 30",
+        );
+        let cfg: Config = toml::from_str(&custom).expect("parse custom");
+        assert_eq!(cfg.runtime.audit_retention_days, 30);
+
+        let mut cfg = Config::default_for(PathBuf::from("data"));
+        cfg.runtime.audit_retention_days = 0;
+        let err = cfg.validate().expect_err("0 retention days must fail");
+        assert!(err.to_string().contains("audit_retention_days"), "err: {err}");
     }
 
     #[test]

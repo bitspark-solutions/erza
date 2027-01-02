@@ -4,9 +4,10 @@
 
 use crate::error::{AgentError, Result};
 use crate::prompt::ContextBuilder;
+use erza_core::redact::redact_secrets;
 use erza_core::{Message, StreamEvent, Usage};
 use erza_llm::{collect_stream, CompletionRequest, LlmProvider};
-use erza_storage::Storage;
+use erza_storage::{NewAuditEvent, Storage};
 use erza_tools::{ToolContext, ToolRegistry};
 use futures_util::StreamExt;
 use std::sync::Arc;
@@ -261,6 +262,19 @@ impl AgentLoop {
                 let _ = self
                     .storage
                     .record_tool_call(session_id, call, &out.content, out.is_error);
+                let arguments_summary: String = redact_secrets(&call.arguments.to_string())
+                    .chars()
+                    .take(300)
+                    .collect();
+                let _ = self.storage.append_audit_event(
+                    &NewAuditEvent::new(self.profile_id.as_str(), "tool.call")
+                        .session(session_id)
+                        .tool(call.name.clone(), Some(call.id.clone()))
+                        .detail(serde_json::json!({
+                            "is_error": out.is_error,
+                            "arguments_summary": arguments_summary,
+                        })),
+                );
                 self.storage
                     .append_message(
                         session_id,
@@ -429,6 +443,49 @@ mod tests {
             .iter()
             .any(|m| m.role == erza_core::Role::Tool
                 && m.content.as_deref() == Some("loop-test-marker")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn tool_cycle_appends_redacted_audit_event() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let ws = std::env::temp_dir().join(format!(
+            "erza-loop-audit-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "audit-marker").unwrap();
+        let secret = "sk-1234567890abcdefghijklmnop";
+        let (agent, storage, sid) = make_loop(
+            vec![
+                MockProvider::tool_call_response(
+                    "read_file",
+                    serde_json::json!({"path": "note.txt", "note": secret}),
+                ),
+                MockProvider::text_response("done"),
+            ],
+            ws.clone(),
+        );
+        let out = agent.run_turn(&sid, "read it", None, None).await.unwrap();
+        assert_eq!(out.tool_calls_made, 1);
+        let rows = storage
+            .list_audit_log("erza", &erza_storage::AuditQuery::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1, "expected one audit row: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.event_type, "tool.call");
+        assert_eq!(row.tool_name.as_deref(), Some("read_file"));
+        assert_eq!(row.call_id.as_deref(), Some("mock-call-1"));
+        assert_eq!(row.session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(row.detail["is_error"], serde_json::json!(false));
+        let summary = row.detail["arguments_summary"].as_str().unwrap_or("");
+        assert!(
+            !summary.contains(secret),
+            "audit summary leaked secret: {summary}"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

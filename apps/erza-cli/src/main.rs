@@ -8,7 +8,7 @@ use erza_agent::{
 };
 use erza_core::{Config, StreamEvent};
 use erza_storage::{
-    migrate_sqlite_to_postgres, PostgresStorage, RunTurnClaim, SqliteStorage, Storage,
+    migrate_sqlite_to_postgres, AuditQuery, PostgresStorage, RunTurnClaim, SqliteStorage, Storage,
 };
 use erza_tools::{default_registry, ToolContext};
 use std::ffi::OsString;
@@ -117,6 +117,32 @@ enum Command {
     Storage {
         #[command(subcommand)]
         action: StorageAction,
+    },
+    /// Audit log inspection and retention pruning (Phase 7).
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditAction {
+    /// List audit events for this profile (newest first).
+    List {
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        event_type: Option<String>,
+        #[arg(long)]
+        tool: Option<String>,
+        /// Emit the entries as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete audit rows older than N days (0 prunes everything up to now).
+    Prune {
+        #[arg(long)]
+        older_than_days: u64,
     },
 }
 
@@ -467,6 +493,7 @@ async fn run(cmd: Command, config_path: Option<PathBuf>) -> Result<()> {
         Command::Collab { action } => cmd_collab(config_path.as_deref(), action).await,
         Command::Schedule { action } => cmd_schedule(config_path.as_deref(), action),
         Command::Storage { action } => cmd_storage(config_path.as_deref(), action),
+        Command::Audit { action } => cmd_audit(config_path.as_deref(), action),
     }
 }
 
@@ -1190,11 +1217,16 @@ async fn cmd_daemon(
     let storage = open_storage(&cfg)?;
     let agent = Arc::new(build_agent(&cfg, storage.clone(), true)?);
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cutoff = retention_cutoff(unix_now_secs(), cfg.runtime.audit_retention_days);
+    if let Err(e) = storage.prune_audit_log(&cfg.agent.profile_id, cutoff) {
+        tracing::warn!(error = %e, "startup audit retention prune failed");
+    }
     spawn_scheduler(
         storage.clone(),
         agent.clone(),
         cfg.agent.profile_id.clone(),
         cancel_rx.clone(),
+        cfg.runtime.audit_retention_days,
     );
     let token = cfg.daemon_token();
     if token.is_none() {
@@ -1654,6 +1686,64 @@ fn cmd_schedule(config_path: Option<&Path>, action: ScheduleAction) -> Result<()
     Ok(())
 }
 
+fn retention_cutoff(now_secs: i64, days: u64) -> i64 {
+    let secs = days.saturating_mul(86_400).min(i64::MAX as u64) as i64;
+    now_secs.saturating_sub(secs)
+}
+
+fn cmd_audit(config_path: Option<&Path>, action: AuditAction) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let storage = open_storage(&cfg)?;
+    match action {
+        AuditAction::List {
+            limit,
+            event_type,
+            tool,
+            json,
+        } => {
+            let query = AuditQuery {
+                event_type,
+                tool_name: tool,
+                since_ts: None,
+                limit,
+            };
+            let rows = storage
+                .list_audit_log(&cfg.agent.profile_id, &query)
+                .map_err(|e| anyhow!(e))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&rows).map_err(|e| anyhow!(e))?
+                );
+            } else if rows.is_empty() {
+                println!("no audit events");
+            } else {
+                for row in rows {
+                    println!(
+                        "{} {} {} tool={} call={} session={} detail={}",
+                        row.id,
+                        row.created_at,
+                        row.event_type,
+                        row.tool_name.as_deref().unwrap_or("-"),
+                        row.call_id.as_deref().unwrap_or("-"),
+                        row.session_id.as_deref().unwrap_or("-"),
+                        row.detail
+                    );
+                }
+            }
+            Ok(())
+        }
+        AuditAction::Prune { older_than_days } => {
+            let cutoff = retention_cutoff(unix_now_secs(), older_than_days);
+            let removed = storage
+                .prune_audit_log(&cfg.agent.profile_id, cutoff)
+                .map_err(|e| anyhow!(e))?;
+            println!("pruned {removed} audit row(s) older than {older_than_days} day(s)");
+            Ok(())
+        }
+    }
+}
+
 fn cmd_storage(config_path: Option<&Path>, action: StorageAction) -> Result<()> {
     match action {
         StorageAction::Migrate { sqlite } => {
@@ -1683,10 +1773,12 @@ fn spawn_scheduler(
     agent: Arc<AgentLoop>,
     profile_id: String,
     cancel_rx: watch::Receiver<bool>,
+    audit_retention_days: u64,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         let mut shutdown_rx = cancel_rx.clone();
+        let mut last_prune = unix_now_secs();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -1699,6 +1791,16 @@ fn spawn_scheduler(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            if now_ts.saturating_sub(last_prune) >= 86_400 {
+                let cutoff = retention_cutoff(now_ts, audit_retention_days);
+                match storage.prune_audit_log(&profile_id, cutoff) {
+                    Ok(removed) => {
+                        tracing::info!(removed, "audit retention prune completed");
+                    }
+                    Err(e) => tracing::warn!(error = %e, "audit retention prune failed"),
+                }
+                last_prune = now_ts;
+            }
             let due = storage
                 .claim_due_schedules(&profile_id, now_ts)
                 .unwrap_or_default();
@@ -1748,6 +1850,13 @@ mod tests {
         Config::default_for(
             std::env::temp_dir().join(format!("erza-cli-storage-{}-{nanos}", std::process::id())),
         )
+    }
+
+    #[test]
+    fn retention_cutoff_handles_zero_and_overflow_safely() {
+        assert_eq!(retention_cutoff(1000, 0), 1000);
+        assert_eq!(retention_cutoff(100_000, 1), 100_000 - 86_400);
+        assert_eq!(retention_cutoff(1000, u64::MAX), i64::MIN + 1001);
     }
 
     #[test]
