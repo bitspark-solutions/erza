@@ -27,5 +27,10 @@ useful engineering work, but must not become unrestricted shell escape.
 ## Consequences
 
 Hermes' `approval/` package validates this direction at larger scale; Erza
-keeps the mechanism minimal until a daemon (Phase 9) can offer richer
-approval channels (local socket/API) behind the same callback seam.
+keeps the mechanism minimal. Phase 7 follow-up (2027-01-02): the `Approver`
+seam is async; the daemon exposes an authenticated loopback queue
+(`GET /approvals`, `POST /approvals/{id}`) with
+`runtime.daemon_approval_timeout_secs` (default 60), denies on timeout/deny/
+shutdown, and records `approval.decision` audit events. `run_command` also
+supports opt-in Linux bubblewrap sandboxing (`runtime.shell_sandbox = "bwrap"`)
+that fails closed.

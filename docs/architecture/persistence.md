@@ -8,10 +8,10 @@ re-implementation clause).
 
 - **SQLite (default)** — `SqliteStorage`: bundled `rusqlite`, one database per
   profile data dir (`<data_dir>/erza.db`), WAL mode, foreign keys on, busy
-  timeout 5s. Schema v2 is created/upgraded idempotently on open (`PRAGMA
-  user_version = 2`; v2 adds `run_turns`). Existing v1 databases upgrade in
-  place without touching prior data. Used whenever `POSTGRES_URL` is unset,
-  empty, or whitespace-only.
+  timeout 5s. Schema v3 is created/upgraded idempotently on open (`PRAGMA
+  user_version = 3`; v2 adds `run_turns`, v3 adds `audit_log`). Existing v1/v2
+  databases upgrade in place without touching prior data. Used whenever
+  `POSTGRES_URL` is unset, empty, or whitespace-only.
 - **PostgreSQL** — `PostgresStorage`: selected when `POSTGRES_URL` is set and
   non-empty. There is no silent fallback: an unreachable/malformed Postgres URL
   fails startup/doctor instead of writing to SQLite.
@@ -50,13 +50,14 @@ Both backends share the same logical schema:
 | `outbox_events` | transactional outbox events (`session.created`, `memory.added`, `run.completed`) |
 | `scheduled_jobs` | interval schedules and their next/last run times |
 | `run_turns` | daemon `/run` idempotency claims/results keyed by `(session_id, turn_seq)`, session FK CASCADE |
+| `audit_log` | append-only security audit events (no session FK so rows survive session deletion), redacted `detail_json`, indexed by profile/created and profile/event type |
 
 Postgres column types mirror the SQLite values with Unix-second `BIGINT`
 timestamps, `BOOLEAN` for flags, `BIGSERIAL` ids for `messages` and
 `usage_records`, `UNIQUE(session_id, seq)` on `messages`, and
 `UNIQUE(profile_id, content)` on `memory_items`; `schema_migrations` records
-versions 1 and 2 (schema v2 adds `run_turns`, applied idempotently on open so
-existing v1 databases upgrade in place). Indexes on `(session_id, seq)`,
+versions 1, 2, and 3 (v2 adds `run_turns`, v3 adds `audit_log`; applied
+idempotently on open so existing databases upgrade in place). Indexes on `(session_id, seq)`,
 `(profile_id, updated_at)` for sessions and memory, and `(status, claimed_at)`
 for `run_turns` match SQLite, plus a GIN expression index on
 `to_tsvector('simple', memory_items.content)`.
@@ -114,11 +115,12 @@ the source has duplicate `memory_items (profile_id, content)` groups, duplicate
 messages/tool_calls/usage→sessions, memory_items→profiles,
 run_turns→sessions). Copy runs in one transaction in FK order (`profiles`,
 `sessions`, `run_turns`, `messages`, `tool_calls`, `usage_records`,
-`memory_items`, `outbox_events`, `scheduled_jobs`), preserves primary keys and
-`seq`, uses bare `ON CONFLICT DO NOTHING` for idempotence (including target
-conflicts on non-PK unique keys), and advances the `messages`/`usage_records`
-identity sequences. Older SQLite sources without `run_turns` are accepted
-(source 0). After commit, target counts must be >= source counts
+`memory_items`, `outbox_events`, `scheduled_jobs`, `audit_log`), preserves
+primary keys and `seq`, uses bare `ON CONFLICT DO NOTHING` for idempotence
+(including target conflicts on non-PK unique keys), and advances the
+`messages`/`usage_records`/`audit_log` identity sequences. Older SQLite sources
+without `run_turns` or `audit_log` are accepted (source 0). After commit,
+target counts must be >= source counts
 (`TableMigration` reports source/inserted/target). Migration never runs
 automatically and executes on a dedicated thread so the sync `postgres`
 client's runtime never nests inside the CLI's async runtime.

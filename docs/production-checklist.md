@@ -1,10 +1,10 @@
 # Production checklist — resource activation
 
 This document covers **resource activation and role decisions**, not all
-remaining code work. The Erza core runtime is implemented for Phases 0–6, 8–10,
-and 13; Phase 7 has documented residual hardening gaps, Phase 11 remains
-trigger/owner-scoped, and Phase 12 scale-out is in progress (see
-`docs/roadmap.md`). The Phase 10 live send path (`erza collab send`) is now
+remaining code work. The Erza core runtime is implemented for Phases 0–10 and
+13 (Phase 7 residual hardening completed 2027-01-02; opt-in bwrap sandbox needs
+Linux user namespaces), Phase 11 remains trigger/owner-scoped, and Phase 12
+scale-out is in progress (see `docs/roadmap.md`). The Phase 10 live send path (`erza collab send`) is now
 implemented and tested locally; endpoints/tokens + `dry_run = false` are now
 sufficient to activate it. Check items off in order and pair them with the
 roadmap work items.
@@ -168,8 +168,9 @@ Loss of both = re-create provider keys; no other state depends on them.
       prompt, chattier than gpt-4o-mini). Local profile and repo default
       remain `gpt-4o-mini`; reverting is a one-line VPS config change.
 - [x] Daemon write/shell policy — **`deny`** (owner decision 2026-12-15;
-      per-call approvals are an interactive-CLI feature; headless daemon
-      approvals are intentionally not exposed yet)
+      headless daemon prompt mode now has an opt-in authenticated loopback
+      approval queue `GET /approvals` + `POST /approvals/{id}` as of
+      2027-01-02, but the VPS profile stays `deny` until owner changes it)
 - [x] Seed schedules — **none at first** (owner decision 2026-12-15)
 - [x] Phase 10 order — **Sana first**, ClickUp/GitHub later (owner
       decision 2026-12-15)

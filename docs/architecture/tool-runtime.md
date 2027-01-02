@@ -47,9 +47,25 @@ files, …) are denied outright for read and write.
 ## Approvals (Phase 7, ADR-0007)
 
 With `approval_mode = "prompt"` (and writes not pre-approved), each Write or
-shell call first invokes the operator `Approver` callback with the tool name
-and a redacted argument summary; refusal returns a tool-error and the run
-continues. Default remains `"deny"`.
+shell call awaits the async operator `Approver` callback with the tool name and
+a redacted argument summary; refusal returns a tool-error and the run
+continues. Default remains `"deny"`. CLI `run`/`chat` uses stdin/stderr; the
+daemon uses a token-protected loopback queue (`GET /approvals`,
+`POST /approvals/{id}`) with timeout `runtime.daemon_approval_timeout_secs`.
+
+## Audit log and sandbox (Phase 7)
+
+Every tool dispatch appends a redacted `tool.call` row to `audit_log` (schema
+v3, no session FK; tool, call id, session, `is_error`, redacted/truncated
+arguments summary). Daemon approval decisions append `approval.decision`.
+`erza audit list` queries/filters entries and `erza audit prune` (plus daemon
+retention via `runtime.audit_retention_days`) trims old rows.
+
+`runtime.shell_sandbox = "none" | "bwrap"` (default `none`). `bwrap` wraps
+`run_command` with bubblewrap on Linux (`--die-with-parent --unshare-all
+--new-session --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind
+<workspace> <workspace> --chdir <cwd> -- <command> <args...>`); non-Linux or
+spawn failure returns a tool error and never runs unsandboxed.
 
 ## Not yet (later phases)
 

@@ -39,11 +39,28 @@ Security is foundational (spec §7.9), not bolted on. Milestone 1 posture:
   The timeout+kill path is covered by a cross-platform test (Windows `ping` /
   Unix `sleep` with `timeout_secs=1`).
 - Per-call operator approvals gate all Write/shell execution when
-  `approval_mode="prompt"`; default `"deny"`. The daemon has no interactive
-  approval channel and **fails fast at startup** if `approval_mode="prompt"`
-  without `allow_write_tools=true` (clear error pointing to `deny` or
-  pre-approved writes), so it never installs the stdin approver or blocks a
-  request handler on stdin.
+  `approval_mode="prompt"`; default `"deny"`. The CLI installs a stdin/stderr
+  approver only for `run`/`chat`. The daemon never installs the stdin approver:
+  in prompt mode it enqueues each request on an in-memory queue exposed over
+  the authenticated loopback API (`GET /approvals`, `POST /approvals/{id}` with
+  `{"approved": bool}`); unresolved requests time out after
+  `runtime.daemon_approval_timeout_secs` (default 60), and deny/shutdown resolve
+  all waiters as denied. Pending entries show only the tool name and the same
+  redacted/truncated argument summary the CLI would print.
+- Dedicated append-only `audit_log` (schema v3 on SQLite and Postgres, no
+  session FK so evidence survives session deletion). The agent loop appends a
+  redacted `tool.call` event after every dispatch (tool, call id, session,
+  `is_error`, redacted/truncated arguments summary); daemon approval decisions
+  append `approval.decision`. `erza audit list` queries newest-first with
+  `--event-type`/`--tool`/`--limit`/`--json`; `erza audit prune --older-than-days
+  N` is explicit, and the daemon prunes per `runtime.audit_retention_days`
+  (default 90) at startup and at most daily.
+- OS-level shell sandbox: `runtime.shell_sandbox = "bwrap"` (default `"none"`)
+  wraps `run_command` in bubblewrap on Linux with a read-only root, isolated
+  `/dev`, `/proc`, `/tmp`, and read-write bind of the workspace only. It fails
+  closed (tool-error, no execution) on non-Linux hosts or when `bwrap` cannot
+  run; `bubblewrap` is installed in the container image. It requires the host/
+  container runtime to permit user namespaces.
 
 ## Supply chain
 
@@ -73,16 +90,16 @@ into system instructions. The stable system prompt explicitly instructs the
 model to treat tool output as evidence, not instructions. Retrieved memory is
 labelled as memory content, not user turns.
 
-## Residual risks / next hardening (Phase 7)
+## Residual risks / next hardening
 
-- Richer approval channels for the daemon (Phase 9): no interactive or remote
-  approval flow exists yet; daemon profiles support `deny` or pre-approved
-  writes only.
-- A dedicated audit-log table/retention beyond the current tool-call rows.
-- OS-level sandboxing for the daemon user (beyond the workspace path jail,
-  argv-only shell, environment allowlist, and resource limits).
 - Cancellation is cooperative: an in-flight tool execution is not pre-empted
   mid-call (it is bounded by per-tool timeouts; shell also has timeout+kill),
   and provider requests rely on cancellation select plus provider timeouts.
 - `cargo audit` catches published RustSec advisories at CI run time only; it
   is not a substitute for reviewing new dependencies/supply chain changes.
+- Bubblewrap sandboxing is opt-in and depends on Linux user-namespace support;
+  without it the shell still relies on the workspace jail, argv-only exec,
+  environment allowlist, timeout+kill, and approval policy.
+- Audit details are redacted/truncated summaries, not full arguments or tool
+  outputs; known secret formats are caught, novel formats without markers are
+  not.
