@@ -105,10 +105,18 @@ pub struct RuntimeConfig {
     /// prune` is explicit. Must be >= 1.
     #[serde(default = "default_audit_retention_days")]
     pub audit_retention_days: u64,
+    /// Daemon approval queue wait timeout in seconds (Phase 7). Pending
+    /// approvals left unresolved longer than this are denied. Must be >= 1.
+    #[serde(default = "default_daemon_approval_timeout_secs")]
+    pub daemon_approval_timeout_secs: u64,
 }
 
 fn default_audit_retention_days() -> u64 {
     90
+}
+
+fn default_daemon_approval_timeout_secs() -> u64 {
+    60
 }
 
 fn default_memory_mode() -> String {
@@ -282,6 +290,7 @@ impl Config {
                 allowed_tools: Vec::new(),
                 denied_tools: Vec::new(),
                 audit_retention_days: default_audit_retention_days(),
+                daemon_approval_timeout_secs: default_daemon_approval_timeout_secs(),
             },
             logging: LoggingConfig::default(),
             collab: CollabConfig::default(),
@@ -422,6 +431,11 @@ impl Config {
                 "runtime.audit_retention_days must be >= 1".into(),
             ));
         }
+        if self.runtime.daemon_approval_timeout_secs == 0 {
+            return Err(CoreError::Config(
+                "runtime.daemon_approval_timeout_secs must be >= 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -460,7 +474,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={} daemon_approval_timeout={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -480,6 +494,7 @@ impl Config {
             self.runtime.daemon_max_body_bytes,
             self.runtime.daemon_max_prompt_chars,
             self.runtime.daemon_max_concurrent_runs,
+            self.runtime.daemon_approval_timeout_secs,
             self.runtime.max_turns,
             self.provider.streaming,
             self.provider.prompt_caching,
@@ -615,6 +630,39 @@ mod tests {
         cfg.runtime.audit_retention_days = 0;
         let err = cfg.validate().expect_err("0 retention days must fail");
         assert!(err.to_string().contains("audit_retention_days"), "err: {err}");
+    }
+
+    #[test]
+    fn daemon_approval_timeout_defaults_parses_and_validates() {
+        let minimal = r#"
+            [agent]
+            name = "Erza"
+            profile_id = "erza"
+            [provider]
+            name = "mock"
+            base_url = ""
+            model = "mock-model"
+            [runtime]
+            data_dir = "data"
+            workspace = "ws"
+        "#;
+        let cfg: Config = toml::from_str(minimal).expect("parse minimal");
+        assert_eq!(cfg.runtime.daemon_approval_timeout_secs, 60);
+
+        let custom = minimal.replace(
+            "workspace = \"ws\"",
+            "workspace = \"ws\"\ndaemon_approval_timeout_secs = 15",
+        );
+        let cfg: Config = toml::from_str(&custom).expect("parse custom");
+        assert_eq!(cfg.runtime.daemon_approval_timeout_secs, 15);
+
+        let mut cfg = Config::default_for(PathBuf::from("data"));
+        cfg.runtime.daemon_approval_timeout_secs = 0;
+        let err = cfg.validate().expect_err("0 timeout must fail");
+        assert!(
+            err.to_string().contains("daemon_approval_timeout_secs"),
+            "err: {err}"
+        );
     }
 
     #[test]

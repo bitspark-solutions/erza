@@ -1,6 +1,8 @@
 //! Erza CLI: init / doctor / config / run / chat / session / memory / tools / skills.
 //! Thin presentation layer over erza-agent; all agent logic lives in the crates.
 
+mod approvals;
+
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use erza_agent::{
@@ -10,7 +12,8 @@ use erza_core::{Config, StreamEvent};
 use erza_storage::{
     migrate_sqlite_to_postgres, AuditQuery, PostgresStorage, RunTurnClaim, SqliteStorage, Storage,
 };
-use erza_tools::{default_registry, ToolContext};
+use approvals::{ApprovalQueue, QueueApprover};
+use erza_tools::{default_registry, Approver, ToolContext};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -325,44 +328,79 @@ fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
     open_storage_with(cfg, url.as_deref())
 }
 
-/// Shared tool context: workspace jail + write policy from config (ADR-0007).
-/// With approval_mode="prompt" (and writes not pre-approved), each Write/shell
-/// call asks the operator on stderr/stdin. Best suited to `erza run`; the
-/// daemon rejects this mode at startup (`validate_daemon_approval`), and in
-/// `chat` mode stdin is the conversation loop, so prompting is opt-in only.
-fn tool_context(cfg: &Config) -> ToolContext {
-    let base = ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools)
-        .with_tool_policy(
-            cfg.runtime.allowed_tools.clone(),
-            cfg.runtime.denied_tools.clone(),
-        );
-    if cfg.runtime.approval_mode == "prompt" && !cfg.runtime.allow_write_tools {
-        base.with_approver(Arc::new(|tool: &str, summary: &str| {
+/// Base tool context: workspace jail + write policy + per-profile tool policy
+/// (ADR-0007). No approver installed yet.
+fn base_tool_context(cfg: &Config) -> ToolContext {
+    ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools).with_tool_policy(
+        cfg.runtime.allowed_tools.clone(),
+        cfg.runtime.denied_tools.clone(),
+    )
+}
+
+struct StdinApprover;
+
+#[async_trait::async_trait]
+impl Approver for StdinApprover {
+    async fn approve(&self, tool: &str, summary: &str) -> bool {
+        let tool = tool.to_string();
+        let summary = summary.to_string();
+        tokio::task::spawn_blocking(move || {
             eprintln!(
                 "\n[approval needed] tool '{tool}'\n  args: {summary}\nAllow this call? [y/N]"
             );
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
             matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
-        }))
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// Shared CLI tool context: workspace jail + write policy from config
+/// (ADR-0007). With approval_mode="prompt" (and writes not pre-approved),
+/// each Write/shell call asks the operator on stderr/stdin. Best suited to
+/// `erza run`; the daemon uses its queue approver instead, and in `chat` mode
+/// stdin is the conversation loop, so prompting is opt-in only.
+fn tool_context(cfg: &Config) -> ToolContext {
+    let base = base_tool_context(cfg);
+    if cfg.runtime.approval_mode == "prompt" && !cfg.runtime.allow_write_tools {
+        base.with_approver(Arc::new(StdinApprover))
     } else {
         base
     }
 }
 
-/// Daemon guard: the daemon has no interactive approval channel, so it must
-/// never install the stdin approver (`approval_mode="prompt"` would block a
-/// request handler waiting on stdin). Fail fast at startup instead.
-fn validate_daemon_approval(cfg: &Config) -> Result<()> {
+/// Daemon tool context: prompt-mode Write/shell calls enqueue on the loopback
+/// approval API instead of reading stdin.
+fn daemon_tool_context(
+    cfg: &Config,
+    storage: Arc<dyn Storage>,
+    approvals: Arc<ApprovalQueue>,
+) -> ToolContext {
+    let base = base_tool_context(cfg);
     if cfg.runtime.approval_mode == "prompt" && !cfg.runtime.allow_write_tools {
-        return Err(anyhow!(
-            "daemon cannot use approval_mode=\"prompt\" (no interactive stdin approval channel); set runtime.approval_mode = \"deny\" or runtime.allow_write_tools = true"
-        ));
+        base.with_approver(Arc::new(QueueApprover::new(
+            approvals,
+            storage,
+            &cfg.agent.profile_id,
+        )))
+    } else {
+        base
     }
-    Ok(())
 }
 
 fn build_agent(cfg: &Config, storage: Arc<dyn Storage>, no_stream: bool) -> Result<AgentLoop> {
+    let tool_ctx = tool_context(cfg);
+    build_agent_with_tool_context(cfg, storage, no_stream, tool_ctx)
+}
+
+fn build_agent_with_tool_context(
+    cfg: &Config,
+    storage: Arc<dyn Storage>,
+    no_stream: bool,
+    tool_ctx: ToolContext,
+) -> Result<AgentLoop> {
     std::fs::create_dir_all(&cfg.runtime.workspace)
         .with_context(|| format!("creating workspace {}", cfg.runtime.workspace.display()))?;
     let provider = erza_llm::build_provider(cfg).map_err(|e| anyhow!(e))?;
@@ -376,7 +414,6 @@ fn build_agent(cfg: &Config, storage: Arc<dyn Storage>, no_stream: bool) -> Resu
         .map(|s| format!("{}: {}", s.name, s.description))
         .collect();
     let ctx = ContextBuilder::new(system, skills_index, cfg.runtime.context_token_budget);
-    let tool_ctx = tool_context(cfg);
     let mut agent = AgentLoop::new(
         provider,
         registry,
@@ -848,6 +885,8 @@ struct DaemonState {
     run_semaphore: Arc<tokio::sync::Semaphore>,
     /// Flips to `true` on graceful shutdown so active /run turns cancel.
     cancel_rx: watch::Receiver<bool>,
+    /// Pending daemon approvals for `approval_mode="prompt"`.
+    approvals: Arc<ApprovalQueue>,
 }
 
 #[derive(serde::Deserialize)]
@@ -903,6 +942,7 @@ async fn health(axum::extract::State(s): axum::extract::State<Arc<DaemonState>>)
             "auth": s.token.is_some(),
             "sessions": sessions,
             "total_tokens": usage.total_tokens,
+            "approvals_pending": s.approvals.len(),
             "limits": {
                 "max_body_bytes": s.cfg.runtime.daemon_max_body_bytes,
                 "max_prompt_chars": s.cfg.runtime.daemon_max_prompt_chars,
@@ -910,6 +950,56 @@ async fn health(axum::extract::State(s): axum::extract::State<Arc<DaemonState>>)
             },
         })),
     )
+}
+
+async fn list_approvals_handler(
+    axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    if !is_authorized(&s, &headers) {
+        return json_err(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing x-erza-token",
+        );
+    }
+    let approvals = s.approvals.list_pending();
+    (
+        axum::http::StatusCode::OK,
+        axum::response::Json(serde_json::json!({ "approvals": approvals })),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct ApprovalDecisionRequest {
+    approved: bool,
+}
+
+async fn resolve_approval_handler(
+    axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    axum::response::Json(req): axum::response::Json<ApprovalDecisionRequest>,
+) -> ApiResult {
+    if !is_authorized(&s, &headers) {
+        return json_err(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing x-erza-token",
+        );
+    }
+    if s.approvals.resolve(&id, req.approved) {
+        (
+            axum::http::StatusCode::OK,
+            axum::response::Json(serde_json::json!({
+                "id": id,
+                "approved": req.approved,
+            })),
+        )
+    } else {
+        json_err(
+            axum::http::StatusCode::NOT_FOUND,
+            "approval not found or expired",
+        )
+    }
 }
 
 async fn list_sessions_handler(
@@ -1212,10 +1302,17 @@ async fn cmd_daemon(
         cfg.runtime.daemon_addr = sa.to_string();
     }
     cfg.validate().map_err(|e| anyhow!(e))?;
-    validate_daemon_approval(&cfg)?;
     init_tracing(&cfg);
     let storage = open_storage(&cfg)?;
-    let agent = Arc::new(build_agent(&cfg, storage.clone(), true)?);
+    let approvals = Arc::new(ApprovalQueue::new(
+        cfg.runtime.daemon_approval_timeout_secs,
+    ));
+    let agent = Arc::new(build_agent_with_tool_context(
+        &cfg,
+        storage.clone(),
+        true,
+        daemon_tool_context(&cfg, storage.clone(), approvals.clone()),
+    )?);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cutoff = retention_cutoff(unix_now_secs(), cfg.runtime.audit_retention_days);
     if let Err(e) = storage.prune_audit_log(&cfg.agent.profile_id, cutoff) {
@@ -1244,6 +1341,7 @@ async fn cmd_daemon(
         agent,
         token,
         cancel_rx,
+        approvals: approvals.clone(),
     });
     let app = axum::Router::new()
         .route("/health", axum::routing::get(health))
@@ -1253,6 +1351,11 @@ async fn cmd_daemon(
             axum::routing::get(get_messages_handler),
         )
         .route("/run", axum::routing::post(run_prompt_handler))
+        .route("/approvals", axum::routing::get(list_approvals_handler))
+        .route(
+            "/approvals/{id}",
+            axum::routing::post(resolve_approval_handler),
+        )
         // Phase 9 hardening: body-size ceiling + access logging.
         .layer(axum::extract::DefaultBodyLimit::max(
             cfg.runtime.daemon_max_body_bytes,
@@ -1267,15 +1370,18 @@ async fn cmd_daemon(
         cfg.runtime.daemon_addr
     );
     let shutdown_cancel = cancel_tx.clone();
+    let shutdown_approvals = approvals.clone();
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_termination_signal().await;
             // Cancel active /run + scheduler turns so graceful shutdown does
             // not wait on long-running work.
             let _ = shutdown_cancel.send(true);
+            shutdown_approvals.deny_all();
         })
         .await;
     let _ = cancel_tx.send(true);
+    approvals.deny_all();
     serve_result.map_err(|e| anyhow!(e))?;
     println!("erza daemon stopped (graceful shutdown)");
     Ok(())
@@ -1941,28 +2047,32 @@ mod tests {
     }
 
     #[test]
-    fn daemon_rejects_prompt_approval_without_preapproved_writes() {
+    fn daemon_tool_context_uses_queue_approver_only_for_prompt_mode() {
         let mut cfg = temp_cfg();
-        cfg.runtime.approval_mode = "prompt".into();
-        cfg.runtime.allow_write_tools = false;
-        let err =
-            validate_daemon_approval(&cfg).expect_err("daemon must reject stdin approval mode");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("approval_mode"), "err: {msg}");
-        assert!(msg.contains("deny"), "err: {msg}");
-        assert!(msg.contains("allow_write_tools"), "err: {msg}");
-    }
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
+        let approvals = Arc::new(ApprovalQueue::new(5));
 
-    #[test]
-    fn daemon_allows_deny_or_preapproved_writes() {
-        let mut cfg = temp_cfg();
         cfg.runtime.approval_mode = "deny".into();
         cfg.runtime.allow_write_tools = false;
-        validate_daemon_approval(&cfg).expect("deny mode is valid for the daemon");
+        let denied_ctx = daemon_tool_context(&cfg, storage.clone(), approvals.clone());
+        assert!(denied_ctx.approver.is_none());
+        let names: Vec<String> = default_registry()
+            .model_definitions(&denied_ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(!names.iter().any(|n| n == "write_file"), "names: {names:?}");
 
         cfg.runtime.approval_mode = "prompt".into();
-        cfg.runtime.allow_write_tools = true;
-        validate_daemon_approval(&cfg).expect("pre-approved writes do not need stdin approval");
+        let prompt_ctx = daemon_tool_context(&cfg, storage, approvals);
+        assert!(prompt_ctx.approver.is_some());
+        let names: Vec<String> = default_registry()
+            .model_definitions(&prompt_ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "write_file"), "names: {names:?}");
     }
 
     #[test]

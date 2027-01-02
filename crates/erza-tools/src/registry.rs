@@ -8,8 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Operator approval callback for Write tools: receives (tool name, redacted
-/// argument summary) and returns true to allow this one call.
-pub type Approver = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// argument summary) and returns true to allow this one call. Async so the
+/// daemon can wait on an approval queue without blocking a runtime worker.
+#[async_trait]
+pub trait Approver: Send + Sync {
+    async fn approve(&self, tool: &str, summary: &str) -> bool;
+}
 
 /// Minimum permission a tool requires. Ordered: Read < Write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,7 +28,7 @@ pub enum Permission {
 pub struct ToolContext {
     pub workspace: PathBuf,
     pub allow_write: bool,
-    pub approver: Option<Approver>,
+    pub approver: Option<Arc<dyn Approver>>,
     allowed_tools: Option<HashSet<String>>,
     denied_tools: HashSet<String>,
 }
@@ -63,7 +67,7 @@ impl ToolContext {
             denied_tools: HashSet::new(),
         }
     }
-    pub fn with_approver(mut self, approver: Approver) -> Self {
+    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
         self.approver = Some(approver);
         self
     }
@@ -209,7 +213,7 @@ impl ToolRegistry {
             if let Some(approver) = &ctx.approver {
                 let summary = redact_secrets(&args.to_string());
                 let summary: String = summary.chars().take(300).collect();
-                if !approver(name, &summary) {
+                if !approver.approve(name, &summary).await {
                     return ToolOutput::error(format!(
                         "denied by operator: approval for tool '{name}' was refused"
                     ));
@@ -237,6 +241,24 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    struct FlagApprover(Arc<AtomicBool>);
+
+    #[async_trait]
+    impl Approver for FlagApprover {
+        async fn approve(&self, _tool: &str, _summary: &str) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct FixedApprover(bool);
+
+    #[async_trait]
+    impl Approver for FixedApprover {
+        async fn approve(&self, _tool: &str, _summary: &str) -> bool {
+            self.0
+        }
+    }
+
     #[tokio::test]
     async fn approver_can_allow_and_deny_writes() {
         let dir = std::env::temp_dir().join(format!(
@@ -250,11 +272,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let reg = crate::builtin::default_registry();
 
-        let allow = AtomicBool::new(false);
-        let approver: Approver = {
-            let a = Arc::new(allow);
-            Arc::new(move |_, _| a.load(Ordering::SeqCst))
-        };
+        let allow = Arc::new(AtomicBool::new(false));
+        let approver: Arc<dyn Approver> = Arc::new(FlagApprover(allow));
         // Approver refuses: write denied before execution.
         let ctx = ToolContext::new(dir.clone(), false).with_approver(approver.clone());
         let out = reg
@@ -263,9 +282,7 @@ mod tests {
         assert!(out.is_error && out.content.contains("denied by operator"));
         assert!(!dir.join("a.txt").exists());
 
-        // Operator approves via shared flag: same context (approver reads flag).
-        // (approver closure captured its own Arc copy; use a fresh context with
-        let approver2: Approver = Arc::new(|_, _| true);
+        let approver2: Arc<dyn Approver> = Arc::new(FixedApprover(true));
         let ctx2 = ToolContext::new(dir.clone(), false).with_approver(approver2);
         let out = reg
             .dispatch("write_file", &json!({"path":"a.txt","content":"x"}), &ctx2)

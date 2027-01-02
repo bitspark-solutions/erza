@@ -248,55 +248,111 @@ fn run_request(prompt: &str, token: &str) -> String {
     )
 }
 
+fn wait_for_pending_approval(port: u16, token: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, json) = api(port, "GET", "/approvals", Some(token), None);
+        if status == 200 {
+            if let Some(id) = json["approvals"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|a| a["id"].as_str())
+            {
+                return id.to_string();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "approval did not appear: status={status} json={json}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
-fn daemon_rejects_prompt_approval_without_stdin_block() {
-    let (data_dir, config) = init_profile("approval-guard");
+fn daemon_prompt_approval_queue_deny_then_approve() {
+    let (data_dir, config) = init_profile("approval-queue");
     let toml = std::fs::read_to_string(&config).unwrap();
     assert!(
         toml.contains("approval_mode = \"deny\""),
         "unexpected config:\n{toml}"
     );
-    std::fs::write(
-        &config,
-        toml.replace("approval_mode = \"deny\"", "approval_mode = \"prompt\""),
-    )
-    .unwrap();
+    let toml = toml
+        .replace("approval_mode = \"deny\"", "approval_mode = \"prompt\"")
+        .replace(
+            "daemon_approval_timeout_secs = 60",
+            "daemon_approval_timeout_secs = 10",
+        );
+    std::fs::write(&config, toml).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_erza"))
-        .arg("--config")
-        .arg(&config)
-        .args(["daemon", "--port", &free_port().to_string()])
-        .env("ERZA_PROVIDER_NAME", "mock")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let port = free_port();
+    let daemon = spawn_daemon(&config, port, &[("ERZA_PROVIDER_NAME", "mock")]);
+    wait_health(port);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("daemon hung on approval_mode=prompt instead of failing fast");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(
-        !status.success(),
-        "daemon must exit non-zero for approval_mode=prompt"
+    // Approval routes require the daemon token.
+    let (status, _) = api(port, "GET", "/approvals", None, None);
+    assert_eq!(status, 401, "unauth /approvals must return 401");
+    let (status, _) = api(
+        port,
+        "POST",
+        "/approvals/unknown",
+        None,
+        Some(&serde_json::json!({"approved": true})),
     );
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("approval_mode"),
-        "stderr should name approval_mode:\n{stderr}"
+    assert_eq!(status, 401, "unauth approval resolve must return 401");
+
+    // First run: operator denies -> tool denied, file not created.
+    let req = run_request("WRITE_DEMO approve me", "test-token-123");
+    let first_run = std::thread::spawn(move || http(port, &req));
+    let id = wait_for_pending_approval(port, "test-token-123");
+    let (status, resolved) = api(
+        port,
+        "POST",
+        &format!("/approvals/{id}"),
+        Some("test-token-123"),
+        Some(&serde_json::json!({"approved": false})),
     );
-    assert!(stderr.contains("deny"), "stderr:\n{stderr}");
-    assert!(stderr.contains("allow_write_tools"), "stderr:\n{stderr}");
+    assert_eq!(status, 200, "resolve deny: {resolved}");
+    assert_eq!(resolved["approved"], serde_json::json!(false));
+    let resp = first_run.join().unwrap();
+    assert!(resp.contains("200"), "denied run resp:\n{resp}");
+    assert!(resp.contains("tool result:"), "denied run resp:\n{resp}");
+    let workspace = data_dir.join("workspace");
+    assert!(
+        !workspace.join("scenario-output.txt").exists(),
+        "denied write_file must not create the file"
+    );
+
+    // Unknown approval id -> 404.
+    let (status, _) = api(
+        port,
+        "POST",
+        "/approvals/not-a-real-id",
+        Some("test-token-123"),
+        Some(&serde_json::json!({"approved": true})),
+    );
+    assert_eq!(status, 404, "unknown approval id must 404");
+
+    // Second run: operator approves -> file is written.
+    let req = run_request("WRITE_DEMO approve me", "test-token-123");
+    let second_run = std::thread::spawn(move || http(port, &req));
+    let id = wait_for_pending_approval(port, "test-token-123");
+    let (status, resolved) = api(
+        port,
+        "POST",
+        &format!("/approvals/{id}"),
+        Some("test-token-123"),
+        Some(&serde_json::json!({"approved": true})),
+    );
+    assert_eq!(status, 200, "resolve approve: {resolved}");
+    assert_eq!(resolved["approved"], serde_json::json!(true));
+    let resp = second_run.join().unwrap();
+    assert!(resp.contains("200"), "approved run resp:\n{resp}");
+    let written = std::fs::read_to_string(workspace.join("scenario-output.txt"))
+        .expect("approved write_file should create the file");
+    assert_eq!(written, "written by scenario\n");
+
+    drop(daemon);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 

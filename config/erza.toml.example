@@ -31,6 +31,9 @@ allow_write_tools = false          # keep false until approvals are configured
 context_token_budget = 24000
 # Audit log retention (days); daemon prunes older rows on startup/daily.
 audit_retention_days = 90
+# Daemon prompt-mode approvals wait this many seconds for
+# GET /approvals + POST /approvals/{id} before denying.
+daemon_approval_timeout_secs = 60
 
 [logging]
 level = "info"
