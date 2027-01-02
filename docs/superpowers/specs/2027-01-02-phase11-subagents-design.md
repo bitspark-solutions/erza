@@ -32,7 +32,15 @@ The goal is a minimal, safe, testable delegation capability that works in CLI
   runner, and child turn/tool budgets are clamped by config caps and parent
   limits.
 - Record normal storage state for the child session (messages, tool calls,
-  usage, audit events) so it is inspectable with existing session commands.
+  usage, audit events, outbox events) so it is inspectable with existing
+  session commands. Child sessions are normal profile sessions; their
+  `session.created`/`run.completed` outbox events are intentionally not
+  suppressed. A failed/cancelled child keeps its persisted session (possibly
+  with only the user task) for inspection; the error result still includes the
+  child session id when the session was created.
+- Record subagent audit lineage via runner-emitted `subagent.start` and
+  `subagent.complete` events carrying parent/child session ids, without
+  changing the generic `tool.call` audit detail shape or `ToolOutput` contract.
 
 ## Non-goals
 
@@ -119,8 +127,23 @@ The goal is a minimal, safe, testable delegation capability that works in CLI
   - `tool_calls_made: usize`
   - `prompt_tokens: u64`
   - `completion_tokens: u64`
-- Add async trait:
-  `pub trait SubagentRunner: Send + Sync { async fn run(&self, request: SubagentRequest, cancel: Option<watch::Receiver<bool>>) -> Result<SubagentResult, String>; }`
+- Add:
+
+```rust
+pub struct SubagentError {
+    pub message: String,
+    pub child_session_id: Option<String>,
+}
+
+#[async_trait]
+pub trait SubagentRunner: Send + Sync {
+    async fn run(
+        &self,
+        request: SubagentRequest,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<SubagentResult, SubagentError>;
+}
+```
 - Add to `ToolContext` (all default `None`/empty, cloned/debug-safe):
   - `subagent_runner: Option<Arc<dyn SubagentRunner>>`
   - `current_session_id: Option<String>`
@@ -149,8 +172,12 @@ The goal is a minimal, safe, testable delegation capability that works in CLI
 - Execution: require runner, forward `SubagentRequest` with
   `ctx.current_session_id.clone()` and `ctx.cancel.clone()`. On success format:
   `subagent completed (session <id>, turns=<n>, tool_calls=<n>):\n<final_text>`
-  with summary capped at 16 KiB (truncation marker). On error return tool-error
-  string. Registry redaction still runs on the final output.
+  with summary capped at 16 KiB (truncation marker). On `SubagentError` return
+  a tool-error: `subagent failed (session <id>): <message>` when
+  `child_session_id` is `Some`, otherwise `subagent failed: <message>`.
+  Registry redaction still runs on the final output. The child session id is
+  present in the tool result content (and thus the parent transcript); no
+  `ToolOutput` metadata contract is added.
 - Register in `default_registry()`; existing tests that count definitions must
   account for availability filtering.
 
@@ -163,21 +190,34 @@ The goal is a minimal, safe, testable delegation capability that works in CLI
 - `AgentSubagentRunner` holds cloned `Arc<dyn LlmProvider>`,
   `Arc<ToolRegistry>`, `Arc<dyn Storage>`, `ContextBuilder` (derive `Clone`),
   base `ToolContext`, and limits.
+- Child session title helper: normalize whitespace to a single line, pass
+  through `erza_core::redact::redact_secrets`, truncate to 60 chars, and format
+  `subagent: <preview>` (empty fallback `subagent: task`).
 - `run`:
   1. Clamp requested `max_turns` to `1..=limits.max_turns` and requested
      `max_tool_calls` to `1..=limits.max_tool_calls` (defaults are the caps).
-  2. Create a child session via
-     `storage.create_session(profile_id, "subagent: <task preview>")`.
-  3. Build child `ToolContext` using `base.subagent_context(...)`; no subagent
+  2. Create a child session via `storage.create_session(profile_id, title)`.
+  3. Emit `subagent.start` audit event (`session_id = child`, detail includes
+     `parent_session_id`, `task_preview`, `max_turns`, `max_tool_calls`,
+     `allowed_tools`/`denied_tools` presence or lists).
+  4. Build child `ToolContext` using `base.subagent_context(...)`; no subagent
      runner is present.
-  4. Build a child `AgentLoop` with the same provider/storage/registry and
+  5. Build a child `AgentLoop` with the same provider/storage/registry and
      cloned `ContextBuilder`, child context, child budgets, streaming disabled,
      same max tokens/temperature/memory mode/prompt cache key.
-  5. Run `child.run_turn(child_session_id, task, None, cancel)`.
-  6. Return `SubagentResult` on success; map `AgentError::Cancelled` to
-     `"subagent cancelled"` error and other errors to their string.
-- Child session persists messages/tool calls/usage/audit; parent session only
-  receives the `delegate_task` tool call/result.
+  6. Run `child.run_turn(child_session_id, task, None, cancel)`.
+  7. On success emit `subagent.complete` (detail includes parent/child session
+     ids, turns, tool calls, token usage, `error = false`) and return
+     `SubagentResult`. On cancellation/error emit `subagent.complete` with
+     `error = true` and the error message (capped/redacted), keep the child
+     session, and return `SubagentError { message, child_session_id:
+     Some(child) }`. `AgentError::Cancelled` maps to `"subagent cancelled"`.
+     A session-creation failure returns `SubagentError` with
+     `child_session_id: None`.
+- Child session persists messages/tool calls/usage/audit/outbox; parent session
+  only receives the `delegate_task` tool call/result. Parent `tool.call` audit
+  detail remains `{is_error, arguments_summary}`; lineage is in the
+  `subagent.*` audit rows.
 
 ### Agent loop integration (`erza-agent::loop_engine`)
 
@@ -219,7 +259,11 @@ The goal is a minimal, safe, testable delegation capability that works in CLI
 - Agent: mock-provider test where parent calls `delegate_task`, child runs a
   fresh session, parent receives summary only, child transcript has no parent
   messages, child cannot call `delegate_task`; cancellation forwarding; budget
-  clamping; storage failure surfaces tool error.
+  clamping; storage failure surfaces tool error; child failure/cancel keeps the
+  session and returns its id; `subagent.start`/`complete` audit rows carry
+  parent/child ids; title redacts secrets and collapses newlines.
+- Outbox: child session creates normal `session.created`/`run.completed` events
+  (no suppression seam).
 - CLI/e2e: `DELEGATE_DEMO` run returns child summary and `session list/show`
   shows a `subagent:` session; daemon path inherits the same wiring.
 - Docs: architecture/agent-runtime + tool-runtime (subagent section), roadmap
