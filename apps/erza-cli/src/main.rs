@@ -448,6 +448,9 @@ fn build_agent_with_tool_context(
             temperature: cfg.provider.temperature,
             memory_search_mode: memory_search_mode.clone(),
             prompt_cache_key: prompt_cache_key.clone(),
+            run_timeout_secs: erza_tools::builtin::DELEGATE_TASK_TIMEOUT_SECS
+                .saturating_sub(5)
+                .max(1),
         },
     ));
     let tool_ctx = tool_ctx.with_subagent_runner(subagent_runner);

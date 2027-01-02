@@ -624,6 +624,7 @@ fn truncate_bytes(bytes: &[u8], max: usize) -> String {
 
 pub struct DelegateTask;
 
+pub const DELEGATE_TASK_TIMEOUT_SECS: u64 = 300;
 const MAX_SUBAGENT_TASK_CHARS: usize = 8_000;
 const MAX_SUBAGENT_SUMMARY_CHARS: usize = 16 * 1024;
 
@@ -718,7 +719,7 @@ impl Tool for DelegateTask {
         ctx.subagent_runner.is_some() || ctx.subagent_available
     }
     fn timeout_secs(&self) -> u64 {
-        300
+        DELEGATE_TASK_TIMEOUT_SECS
     }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
         let Some(runner) = &ctx.subagent_runner else {

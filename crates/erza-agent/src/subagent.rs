@@ -24,6 +24,34 @@ pub struct SubagentOptions {
     pub temperature: Option<f64>,
     pub memory_search_mode: String,
     pub prompt_cache_key: Option<String>,
+    /// Runner-owned timeout, slightly below the tool dispatch timeout so the
+    /// runner can emit `subagent.complete` and return the child session id.
+    pub run_timeout_secs: u64,
+}
+
+/// Emits a completion audit row if the runner future is dropped before it can
+/// finish normally (e.g. the parent request/future is cancelled).
+struct CompletionGuard<'a> {
+    runner: &'a AgentSubagentRunner,
+    child_session_id: String,
+    parent_session_id: Option<String>,
+    completed: bool,
+}
+
+impl Drop for CompletionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.runner.emit_complete(
+                &self.child_session_id,
+                serde_json::json!({
+                    "parent_session_id": self.parent_session_id,
+                    "child_session_id": self.child_session_id,
+                    "error": true,
+                    "message": "subagent cancelled: parent future dropped",
+                }),
+            );
+        }
+    }
 }
 
 pub struct AgentSubagentRunner {
@@ -111,6 +139,17 @@ impl SubagentRunner for AgentSubagentRunner {
             }
         };
 
+        let redacted_allowed_tools: Option<Vec<String>> =
+            request.allowed_tools.as_ref().map(|list| {
+                list.iter()
+                    .map(|name| redact_secrets(name))
+                    .collect::<Vec<_>>()
+            });
+        let redacted_denied_tools: Vec<String> = request
+            .denied_tools
+            .iter()
+            .map(|name| redact_secrets(name))
+            .collect();
         let _ = self.storage.append_audit_event(
             &NewAuditEvent::new(self.options.profile_id.as_str(), "subagent.start")
                 .session(child_session_id.clone())
@@ -120,11 +159,17 @@ impl SubagentRunner for AgentSubagentRunner {
                     "task_preview": preview,
                     "max_turns": max_turns,
                     "max_tool_calls": max_tool_calls,
-                    "allowed_tools": request.allowed_tools,
-                    "denied_tools": request.denied_tools,
+                    "allowed_tools": redacted_allowed_tools,
+                    "denied_tools": redacted_denied_tools,
                 })),
         );
 
+        let mut completion_guard = CompletionGuard {
+            runner: self,
+            child_session_id: child_session_id.clone(),
+            parent_session_id: parent_session_id.clone(),
+            completed: false,
+        };
         let child_ctx = self
             .base_tool_ctx
             .subagent_context(request.allowed_tools.clone(), request.denied_tools.clone());
@@ -144,10 +189,26 @@ impl SubagentRunner for AgentSubagentRunner {
         child.set_memory_search_mode(self.options.memory_search_mode.clone());
         child.set_prompt_cache_key(self.options.prompt_cache_key.clone());
 
-        match child
-            .run_turn(&child_session_id, &request.task, None, cancel)
-            .await
-        {
+        let timeout_secs = self.options.run_timeout_secs.max(1);
+        let outcome = tokio::select! {
+            result = child.run_turn(&child_session_id, &request.task, None, cancel) => result,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
+                let message = format!("subagent timed out after {timeout_secs}s");
+                let safe_message: String = redact_secrets(&message).chars().take(500).collect();
+                self.emit_complete(
+                    &child_session_id,
+                    serde_json::json!({
+                        "parent_session_id": parent_session_id,
+                        "child_session_id": child_session_id.clone(),
+                        "error": true,
+                        "message": safe_message,
+                    }),
+                );
+                completion_guard.completed = true;
+                return Err(SubagentError::new(message, Some(child_session_id)));
+            }
+        };
+        match outcome {
             Ok(out) => {
                 self.emit_complete(
                     &child_session_id,
@@ -161,6 +222,7 @@ impl SubagentRunner for AgentSubagentRunner {
                         "completion_tokens": out.usage.completion_tokens,
                     }),
                 );
+                completion_guard.completed = true;
                 Ok(SubagentResult {
                     child_session_id,
                     final_text: out.final_text,
@@ -185,6 +247,7 @@ impl SubagentRunner for AgentSubagentRunner {
                         "message": safe_message,
                     }),
                 );
+                completion_guard.completed = true;
                 Err(SubagentError::new(message, Some(child_session_id)))
             }
         }
@@ -197,12 +260,13 @@ mod tests {
     use crate::loop_engine::AgentLoop;
     use crate::prompt::ContextBuilder;
     use erza_core::Role;
-    use erza_llm::MockProvider;
+    use erza_llm::{CompletionRequest, CompletionResponse, LlmProvider, MockProvider};
     use erza_storage::{AuditQuery, SqliteStorage, Storage};
     use erza_tools::{default_registry, SubagentRequest, SubagentRunner, ToolContext};
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn temp_ws(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -226,6 +290,37 @@ mod tests {
             temperature: None,
             memory_search_mode: "keyword".into(),
             prompt_cache_key: None,
+            run_timeout_secs: 5,
+        }
+    }
+
+    struct HangingProvider {
+        started: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for HangingProvider {
+        fn name(&self) -> &str {
+            "hang"
+        }
+        fn model(&self) -> &str {
+            "hang-model"
+        }
+        async fn complete(
+            &self,
+            _req: CompletionRequest,
+        ) -> erza_llm::error::Result<CompletionResponse> {
+            if let Some(started) = &self.started {
+                started.notify_one();
+            }
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> erza_llm::error::Result<erza_llm::provider::EventStream> {
+            unreachable!("hanging provider is non-streaming")
         }
     }
 
@@ -476,6 +571,153 @@ mod tests {
             err.message
         );
         assert!(err.child_session_id.is_none());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn start_audit_redacts_secret_shaped_tool_names() {
+        let ws = temp_ws("audit-redact");
+        let provider = Arc::new(MockProvider::new(vec![MockProvider::text_response("ok")]));
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
+        let runner = AgentSubagentRunner::new(
+            provider,
+            Arc::new(default_registry()),
+            storage.clone(),
+            ContextBuilder::new("You are Erza.".into(), vec![], 4000),
+            ToolContext::new(ws.clone(), true),
+            options(2, 2),
+        );
+        let secret = "sk-1234567890abcdefghijklmnop";
+        let req = SubagentRequest {
+            parent_session_id: Some("parent-1".into()),
+            task: "do work".into(),
+            max_turns: None,
+            max_tool_calls: None,
+            allowed_tools: Some(vec!["read_file".into(), secret.into()]),
+            denied_tools: vec!["write_file".into(), secret.into()],
+        };
+        runner.run(req, None).await.unwrap();
+        let starts = storage
+            .list_audit_log(
+                "erza",
+                &AuditQuery {
+                    event_type: Some("subagent.start".into()),
+                    ..AuditQuery::default()
+                },
+            )
+            .unwrap();
+        let detail = starts[0].detail.to_string();
+        assert!(
+            !detail.contains(secret),
+            "subagent.start detail leaked secret: {detail}"
+        );
+        assert!(
+            detail.contains("[REDACTED]"),
+            "expected redaction marker: {detail}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn runner_timeout_keeps_child_session_and_emits_complete() {
+        let ws = temp_ws("timeout");
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
+        let mut opts = options(2, 2);
+        opts.run_timeout_secs = 1;
+        let runner = AgentSubagentRunner::new(
+            Arc::new(HangingProvider { started: None }),
+            Arc::new(default_registry()),
+            storage.clone(),
+            ContextBuilder::new("You are Erza.".into(), vec![], 4000),
+            ToolContext::new(ws.clone(), true),
+            opts,
+        );
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            runner.run(request("hang", None), None),
+        )
+        .await
+        .expect("runner must enforce its own timeout")
+        .unwrap_err();
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "runner returned before its timeout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(err.message, "subagent timed out after 1s");
+        let child_id = err.child_session_id.expect("child id on timeout");
+        assert!(storage.session_exists(&child_id).unwrap());
+        let complete = storage
+            .list_audit_log(
+                "erza",
+                &AuditQuery {
+                    event_type: Some("subagent.complete".into()),
+                    ..AuditQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(complete.len(), 1);
+        assert_eq!(complete[0].session_id.as_deref(), Some(child_id.as_str()));
+        assert_eq!(complete[0].detail["error"], json!(true));
+        assert!(
+            complete[0].detail["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("timed out"),
+            "detail: {}",
+            complete[0].detail
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn dropping_runner_future_emits_complete_error_audit() {
+        let ws = temp_ws("dropped");
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory("erza", "Erza").unwrap());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let mut opts = options(2, 2);
+        opts.run_timeout_secs = 60;
+        let runner = Arc::new(AgentSubagentRunner::new(
+            Arc::new(HangingProvider {
+                started: Some(started.clone()),
+            }),
+            Arc::new(default_registry()),
+            storage.clone(),
+            ContextBuilder::new("You are Erza.".into(), vec![], 4000),
+            ToolContext::new(ws.clone(), true),
+            opts,
+        ));
+        let r2 = runner.clone();
+        let h = tokio::spawn(async move { r2.run(request("hang", None), None).await });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("child provider should start");
+        h.abort();
+        let _ = h.await;
+        let complete = storage
+            .list_audit_log(
+                "erza",
+                &AuditQuery {
+                    event_type: Some("subagent.complete".into()),
+                    ..AuditQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(complete.len(), 1, "drop guard must complete audit");
+        assert!(complete[0].session_id.is_some());
+        assert_eq!(complete[0].detail["error"], json!(true));
+        assert!(
+            complete[0].detail["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dropped"),
+            "detail: {}",
+            complete[0].detail
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

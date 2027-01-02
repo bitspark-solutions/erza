@@ -54,10 +54,14 @@ narrowed context and streaming disabled, and runs the task. Only the final
 summary + child session id return to the parent; the child transcript,
 messages, tool calls, usage, outbox events, and audit rows persist normally.
 `subagent.start`/`subagent.complete` audit rows carry parent/child session ids
-and budget/outcome metadata (errors redacted/capped). Failed or cancelled
-children keep their session (possibly empty) and return the child id; child
-contexts have no runner, so nested delegation is rejected. Parent
-`tool.call` audit detail remains the generic redacted args summary.
+and budget/outcome metadata (task preview, tool-name lists, and error messages
+redacted/capped). The runner owns a timeout slightly below the 300s tool
+dispatch timeout (default 295s) and a drop guard, so timeout or dropped parent
+future still emits `subagent.complete { error: true }` and timeout returns the
+child session id. Failed or cancelled children keep their session (possibly
+empty) and return the child id; child contexts have no runner, so nested
+delegation is rejected. Parent `tool.call` audit detail remains the generic
+redacted args summary.
 
 ## Skills (`skills.rs`)
 
