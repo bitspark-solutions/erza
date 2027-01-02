@@ -6,6 +6,7 @@
 //! (`.env`, key material, credential stores) are never readable by tools.
 
 use crate::registry::{Permission, SandboxMode, Tool, ToolContext, ToolOutput, ToolRegistry};
+use crate::subagent::{SubagentRequest, SubagentResult};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -619,6 +620,159 @@ fn truncate_bytes(bytes: &[u8], max: usize) -> String {
     }
 }
 
+// ---- delegate_task (Phase 11 subagents) ----
+
+pub struct DelegateTask;
+
+const MAX_SUBAGENT_TASK_CHARS: usize = 8_000;
+const MAX_SUBAGENT_SUMMARY_CHARS: usize = 16 * 1024;
+
+fn parse_positive_budget(
+    args: &Value,
+    key: &str,
+) -> std::result::Result<Option<usize>, ToolOutput> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(0) | None => Err(ToolOutput::error(format!(
+                "'{key}' must be an integer >= 1"
+            ))),
+            Some(n) if n > usize::MAX as u64 => {
+                Err(ToolOutput::error(format!("'{key}' is too large")))
+            }
+            Some(n) => Ok(Some(n as usize)),
+        },
+    }
+}
+
+fn parse_tool_list(
+    args: &Value,
+    key: &str,
+) -> std::result::Result<Option<Vec<String>>, ToolOutput> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(ToolOutput::error(format!(
+                        "'{key}' must be an array of strings"
+                    )));
+                };
+                if s.trim().is_empty() || s.trim() != s {
+                    return Err(ToolOutput::error(format!(
+                        "'{key}' entries must be non-empty tool names without surrounding whitespace"
+                    )));
+                }
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(ToolOutput::error(format!(
+            "'{key}' must be an array of strings"
+        ))),
+    }
+}
+
+fn format_subagent_result(result: SubagentResult) -> String {
+    let final_text = if result.final_text.chars().count() > MAX_SUBAGENT_SUMMARY_CHARS {
+        let prefix: String = result
+            .final_text
+            .chars()
+            .take(MAX_SUBAGENT_SUMMARY_CHARS)
+            .collect();
+        format!("{prefix}…[truncated]")
+    } else {
+        result.final_text
+    };
+    format!(
+        "subagent completed (session {}, turns={}, tool_calls={}):\n{final_text}",
+        result.child_session_id, result.turns_used, result.tool_calls_made
+    )
+}
+
+#[async_trait]
+impl Tool for DelegateTask {
+    fn name(&self) -> &str {
+        "delegate_task"
+    }
+    fn description(&self) -> &str {
+        "Delegate a focused, independent task to an isolated subagent with its own persisted session and bounded budget. Returns only a summary and the child session id."
+    }
+    fn input_schema(&self) -> Value {
+        schema(
+            serde_json::json!({
+                "task": { "type": "string" },
+                "max_turns": { "type": "integer" },
+                "max_tool_calls": { "type": "integer" },
+                "allowed_tools": { "type": "array", "items": { "type": "string" } },
+                "denied_tools": { "type": "array", "items": { "type": "string" } },
+            }),
+            &["task"],
+        )
+    }
+    fn required_permission(&self) -> Permission {
+        Permission::Read
+    }
+    fn is_available(&self, ctx: &ToolContext) -> bool {
+        ctx.subagent_runner.is_some() || ctx.subagent_available
+    }
+    fn timeout_secs(&self) -> u64 {
+        300
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(runner) = &ctx.subagent_runner else {
+            return ToolOutput::error("delegate_task is not available in this context");
+        };
+        let Some(task) = arg_str(args, "task") else {
+            return ToolOutput::error("missing required argument: task");
+        };
+        if task.trim().is_empty() {
+            return ToolOutput::error("'task' must not be empty");
+        }
+        let task_len = task.chars().count();
+        if task_len > MAX_SUBAGENT_TASK_CHARS {
+            return ToolOutput::error(format!(
+                "'task' exceeds {MAX_SUBAGENT_TASK_CHARS} characters"
+            ));
+        }
+        let max_turns = match parse_positive_budget(args, "max_turns") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let max_tool_calls = match parse_positive_budget(args, "max_tool_calls") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let allowed_tools = match parse_tool_list(args, "allowed_tools") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let denied_tools = match parse_tool_list(args, "denied_tools") {
+            Ok(v) => v.unwrap_or_default(),
+            Err(e) => return e,
+        };
+        let request = SubagentRequest {
+            parent_session_id: ctx.current_session_id.clone(),
+            task: task.to_string(),
+            max_turns,
+            max_tool_calls,
+            allowed_tools,
+            denied_tools,
+        };
+        match runner.run(request, ctx.cancel.clone()).await {
+            Ok(result) => ToolOutput::ok(format_subagent_result(result)),
+            Err(err) => {
+                let content = match err.child_session_id {
+                    Some(id) => format!("subagent failed (session {id}): {}", err.message),
+                    None => format!("subagent failed: {}", err.message),
+                };
+                ToolOutput::error(content)
+            }
+        }
+    }
+}
+
 /// Registry with all built-in tools.
 pub fn default_registry() -> ToolRegistry {
     let mut r = ToolRegistry::new();
@@ -629,12 +783,14 @@ pub fn default_registry() -> ToolRegistry {
     r.register(Arc::new(WriteFile));
     r.register(Arc::new(ApplyPatch));
     r.register(Arc::new(RunCommand));
+    r.register(Arc::new(DelegateTask));
     r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subagent::{SubagentError, SubagentRequest, SubagentResult, SubagentRunner};
     use serde_json::json;
 
     fn test_ctx() -> (ToolContext, PathBuf) {
@@ -841,6 +997,173 @@ mod tests {
         let bind2 = args2.iter().position(|a| a == "--bind").unwrap();
         assert_eq!(&args2[bind2..bind2 + 3], ["--bind", &expected, &expected]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct CaptureDelegateRunner {
+        seen: std::sync::Mutex<Option<SubagentRequest>>,
+        saw_cancel: std::sync::atomic::AtomicBool,
+        final_text: String,
+        error: Option<SubagentError>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CaptureDelegateRunner {
+        fn ok(final_text: impl Into<String>) -> Self {
+            Self {
+                seen: std::sync::Mutex::new(None),
+                saw_cancel: std::sync::atomic::AtomicBool::new(false),
+                final_text: final_text.into(),
+                error: None,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn err(err: SubagentError) -> Self {
+            Self {
+                seen: std::sync::Mutex::new(None),
+                saw_cancel: std::sync::atomic::AtomicBool::new(false),
+                final_text: String::new(),
+                error: Some(err),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SubagentRunner for CaptureDelegateRunner {
+        async fn run(
+            &self,
+            request: SubagentRequest,
+            cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> std::result::Result<SubagentResult, SubagentError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.saw_cancel
+                .store(cancel.is_some(), std::sync::atomic::Ordering::SeqCst);
+            *self.seen.lock().unwrap() = Some(request);
+            if let Some(err) = &self.error {
+                return Err(err.clone());
+            }
+            Ok(SubagentResult {
+                child_session_id: "child-1".into(),
+                final_text: self.final_text.clone(),
+                turns_used: 2,
+                tool_calls_made: 1,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+            })
+        }
+    }
+
+    fn delegate_ctx(runner: Arc<CaptureDelegateRunner>) -> (ToolContext, PathBuf) {
+        let (mut ctx, dir) = test_ctx();
+        ctx.subagent_runner = Some(runner);
+        ctx.subagent_available = true;
+        ctx.current_session_id = Some("parent-1".into());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        ctx.cancel = Some(rx);
+        (ctx, dir)
+    }
+
+    #[tokio::test]
+    async fn delegate_task_forwards_request_and_formats_output() {
+        let runner = Arc::new(CaptureDelegateRunner::ok("child final"));
+        let (ctx, dir) = delegate_ctx(runner.clone());
+        let out = DelegateTask
+            .execute(
+                &json!({
+                    "task": "do the thing",
+                    "max_turns": 2,
+                    "max_tool_calls": 3,
+                    "allowed_tools": ["read_file"],
+                    "denied_tools": ["run_command"]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            out.content,
+            "subagent completed (session child-1, turns=2, tool_calls=1):\nchild final"
+        );
+        let seen = runner.seen.lock().unwrap().clone().expect("runner called");
+        assert_eq!(seen.parent_session_id.as_deref(), Some("parent-1"));
+        assert_eq!(seen.task, "do the thing");
+        assert_eq!(seen.max_turns, Some(2));
+        assert_eq!(seen.max_tool_calls, Some(3));
+        assert_eq!(seen.allowed_tools, Some(vec!["read_file".to_string()]));
+        assert_eq!(seen.denied_tools, vec!["run_command".to_string()]);
+        assert!(runner.saw_cancel.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_task_truncates_long_summary() {
+        let runner = Arc::new(CaptureDelegateRunner::ok("x".repeat(20_000)));
+        let (ctx, dir) = delegate_ctx(runner);
+        let out = DelegateTask
+            .execute(&json!({"task": "long answer"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.ends_with("…[truncated]"), "{}", out.content);
+        assert_eq!(out.content.matches('x').count(), 16 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_task_formats_errors_with_and_without_child_id() {
+        let with_id = Arc::new(CaptureDelegateRunner::err(SubagentError::new(
+            "boom",
+            Some("child-x".into()),
+        )));
+        let (ctx, dir) = delegate_ctx(with_id);
+        let out = DelegateTask.execute(&json!({"task": "fail"}), &ctx).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, "subagent failed (session child-x): boom");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let without_id = Arc::new(CaptureDelegateRunner::err(SubagentError::new("boom", None)));
+        let (ctx, dir) = delegate_ctx(without_id);
+        let out = DelegateTask.execute(&json!({"task": "fail"}), &ctx).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, "subagent failed: boom");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_task_rejects_invalid_arguments_without_calling_runner() {
+        let runner = Arc::new(CaptureDelegateRunner::ok("should not run"));
+        let (ctx, dir) = delegate_ctx(runner.clone());
+        let bad_args = [
+            json!({}),
+            json!({"task": "   "}),
+            json!({"task": "a".repeat(8001)}),
+            json!({"task": "x", "max_turns": 0}),
+            json!({"task": "x", "max_turns": "two"}),
+            json!({"task": "x", "max_tool_calls": 0}),
+            json!({"task": "x", "max_tool_calls": -1}),
+            json!({"task": "x", "allowed_tools": "read_file"}),
+            json!({"task": "x", "allowed_tools": [1]}),
+            json!({"task": "x", "allowed_tools": [" read_file"]}),
+            json!({"task": "x", "denied_tools": [""]}),
+        ];
+        for args in bad_args {
+            let out = DelegateTask.execute(&args, &ctx).await;
+            assert!(out.is_error, "args {args} should fail: {}", out.content);
+        }
+        assert_eq!(
+            runner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "invalid args must not spawn a child"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_task_requires_runner() {
+        let (ctx, dir) = test_ctx();
+        let out = DelegateTask.execute(&json!({"task": "hello"}), &ctx).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("not available"), "{}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

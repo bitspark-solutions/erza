@@ -1,3 +1,4 @@
+use crate::subagent::SubagentRunner;
 use async_trait::async_trait;
 use erza_core::redact::redact_secrets;
 use erza_llm::ModelToolDef;
@@ -58,6 +59,12 @@ pub struct ToolContext {
     allowed_tools: Option<HashSet<String>>,
     denied_tools: HashSet<String>,
     pub sandbox: SandboxMode,
+    pub subagent_runner: Option<Arc<dyn SubagentRunner>>,
+    pub current_session_id: Option<String>,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Whether the runtime supports subagents even before a runner is attached
+    /// (used by tool-listing surfaces).
+    pub subagent_available: bool,
 }
 
 impl Clone for ToolContext {
@@ -69,6 +76,10 @@ impl Clone for ToolContext {
             allowed_tools: self.allowed_tools.clone(),
             denied_tools: self.denied_tools.clone(),
             sandbox: self.sandbox,
+            subagent_runner: self.subagent_runner.clone(),
+            current_session_id: self.current_session_id.clone(),
+            cancel: self.cancel.clone(),
+            subagent_available: self.subagent_available,
         }
     }
 }
@@ -82,6 +93,10 @@ impl std::fmt::Debug for ToolContext {
             .field("allowed_tools", &self.allowed_tools)
             .field("denied_tools", &self.denied_tools)
             .field("sandbox", &self.sandbox)
+            .field("subagent_runner_present", &self.subagent_runner.is_some())
+            .field("current_session_id", &self.current_session_id)
+            .field("cancel_present", &self.cancel.is_some())
+            .field("subagent_available", &self.subagent_available)
             .finish()
     }
 }
@@ -95,6 +110,10 @@ impl ToolContext {
             allowed_tools: None,
             denied_tools: HashSet::new(),
             sandbox: SandboxMode::None,
+            subagent_runner: None,
+            current_session_id: None,
+            cancel: None,
+            subagent_available: false,
         }
     }
     pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
@@ -104,6 +123,47 @@ impl ToolContext {
     pub fn with_sandbox(mut self, sandbox: SandboxMode) -> Self {
         self.sandbox = sandbox;
         self
+    }
+    pub fn with_subagent_runner(mut self, runner: Arc<dyn SubagentRunner>) -> Self {
+        self.subagent_runner = Some(runner);
+        self.subagent_available = true;
+        self
+    }
+    pub fn with_subagent_available(mut self, available: bool) -> Self {
+        self.subagent_available = available;
+        self
+    }
+    /// Child tool context: inherit workspace/approval/sandbox, narrow the tool
+    /// policy (allowlist intersection, denylist union), and strip subagent
+    /// capability to prevent recursion.
+    pub fn subagent_context(
+        &self,
+        allowed: Option<Vec<String>>,
+        denied: Vec<String>,
+    ) -> ToolContext {
+        let requested_allowed: Option<HashSet<String>> = allowed.map(|v| v.into_iter().collect());
+        let allowed_tools = match (self.allowed_tools.as_ref(), requested_allowed) {
+            (Some(parent), Some(requested)) => {
+                Some(parent.intersection(&requested).cloned().collect())
+            }
+            (Some(parent), None) => Some(parent.clone()),
+            (None, Some(requested)) => Some(requested),
+            (None, None) => None,
+        };
+        let mut denied_tools = self.denied_tools.clone();
+        denied_tools.extend(denied);
+        ToolContext {
+            workspace: self.workspace.clone(),
+            allow_write: self.allow_write,
+            approver: self.approver.clone(),
+            allowed_tools,
+            denied_tools,
+            sandbox: self.sandbox,
+            subagent_runner: None,
+            current_session_id: None,
+            cancel: None,
+            subagent_available: false,
+        }
     }
     /// Per-profile tool policy: a non-empty `allowed` list is an allowlist
     /// (only those tools may be offered/executed); `denied` always wins.
@@ -177,6 +237,9 @@ pub trait Tool: Send + Sync {
     fn required_permission(&self) -> Permission {
         Permission::Read
     }
+    fn is_available(&self, _ctx: &ToolContext) -> bool {
+        true
+    }
     fn timeout_secs(&self) -> u64 {
         30
     }
@@ -216,7 +279,11 @@ impl ToolRegistry {
         let mut defs: Vec<ModelToolDef> = self
             .tools
             .values()
-            .filter(|t| ctx.allows_tool(t.name()) && ctx.permits(t.required_permission()))
+            .filter(|t| {
+                ctx.allows_tool(t.name())
+                    && ctx.permits(t.required_permission())
+                    && t.is_available(ctx)
+            })
             .map(|t| ModelToolDef {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
@@ -235,6 +302,9 @@ impl ToolRegistry {
         };
         if let Some(reason) = ctx.tool_policy_denial(name) {
             return ToolOutput::error(format!("permission denied: {reason}"));
+        }
+        if !tool.is_available(ctx) {
+            return ToolOutput::error(format!("tool '{name}' is not available in this context"));
         }
         if !ctx.permits(tool.required_permission()) {
             return ToolOutput::error(format!(
@@ -272,8 +342,10 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subagent::{SubagentError, SubagentRequest, SubagentResult};
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     struct FlagApprover(Arc<AtomicBool>);
 
@@ -405,12 +477,177 @@ mod tests {
         let dir = temp_workspace("empty");
         let reg = crate::builtin::default_registry();
         let ctx = ToolContext::new(dir.clone(), true).with_tool_policy(vec![], vec![]);
-        assert_eq!(reg.model_definitions(&ctx).len(), reg.len());
+        let names: Vec<String> = reg
+            .model_definitions(&ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(!names.contains(&"delegate_task".to_string()));
+        assert_eq!(names.len(), reg.len() - 1);
         let out = reg
             .dispatch("search_files", &json!({"query": "policy"}), &ctx)
             .await;
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("policy-marker"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CaptureRunner {
+        seen: Mutex<Option<SubagentRequest>>,
+        result: SubagentResult,
+    }
+
+    #[async_trait]
+    impl SubagentRunner for CaptureRunner {
+        async fn run(
+            &self,
+            request: SubagentRequest,
+            _cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> Result<SubagentResult, SubagentError> {
+            *self.seen.lock().unwrap() = Some(request);
+            Ok(self.result.clone())
+        }
+    }
+
+    struct AllowAllApprover;
+
+    #[async_trait]
+    impl Approver for AllowAllApprover {
+        async fn approve(&self, _tool: &str, _summary: &str) -> bool {
+            true
+        }
+    }
+
+    fn capture_runner() -> Arc<CaptureRunner> {
+        Arc::new(CaptureRunner {
+            seen: Mutex::new(None),
+            result: SubagentResult {
+                child_session_id: "child-1".into(),
+                final_text: "child summary".into(),
+                turns_used: 1,
+                tool_calls_made: 0,
+                prompt_tokens: 3,
+                completion_tokens: 4,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn delegate_task_availability_filtering_and_dispatch() {
+        let dir = temp_workspace("subagent-avail");
+        let reg = crate::builtin::default_registry();
+        let ctx = ToolContext::new(dir.clone(), true);
+        let names: Vec<String> = reg
+            .model_definitions(&ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(!names.contains(&"delegate_task".to_string()));
+        let out = reg
+            .dispatch("delegate_task", &json!({"task": "hello"}), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("not available"),
+            "unexpected error: {}",
+            out.content
+        );
+
+        // Lightweight listing flag advertises it, but dispatch still needs a runner.
+        let listing_ctx = ToolContext::new(dir.clone(), true).with_subagent_available(true);
+        let names: Vec<String> = reg
+            .model_definitions(&listing_ctx)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(names.contains(&"delegate_task".to_string()));
+        let out = reg
+            .dispatch("delegate_task", &json!({"task": "hello"}), &listing_ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("not available"),
+            "unexpected error: {}",
+            out.content
+        );
+
+        let runner = capture_runner();
+        let ctx2 = ToolContext::new(dir.clone(), true).with_subagent_runner(runner.clone());
+        let names: Vec<String> = reg
+            .model_definitions(&ctx2)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(names.contains(&"delegate_task".to_string()));
+        let out = reg
+            .dispatch("delegate_task", &json!({"task": "do work"}), &ctx2)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("subagent completed (session child-1"));
+        let seen = runner.seen.lock().unwrap().clone().expect("runner called");
+        assert_eq!(seen.task, "do work");
+        assert_eq!(seen.parent_session_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_context_narrows_policy_and_strips_runner() {
+        let dir = temp_workspace("subagent-context");
+        let mut ctx = ToolContext::new(dir.clone(), false)
+            .with_tool_policy(
+                vec![
+                    "read_file".into(),
+                    "list_directory".into(),
+                    "search_files".into(),
+                ],
+                vec!["search_files".into()],
+            )
+            .with_sandbox(SandboxMode::Bwrap)
+            .with_approver(Arc::new(AllowAllApprover))
+            .with_subagent_runner(capture_runner());
+        ctx.current_session_id = Some("parent-1".into());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        ctx.cancel = Some(rx);
+
+        let child = ctx.subagent_context(
+            Some(vec![
+                "read_file".into(),
+                "list_directory".into(),
+                "write_file".into(),
+            ]),
+            vec!["read_file".into()],
+        );
+        assert!(child.subagent_runner.is_none());
+        assert!(!child.subagent_available);
+        assert!(child.current_session_id.is_none());
+        assert!(child.cancel.is_none());
+        assert!(child.approver.is_some());
+        assert_eq!(child.workspace, dir);
+        assert_eq!(child.sandbox, SandboxMode::Bwrap);
+        assert!(child.permits(Permission::Write), "approver inherited");
+        assert!(!child.allows_tool("read_file"));
+        assert!(!child.allows_tool("search_files"));
+        assert!(!child.allows_tool("write_file"));
+        assert!(child.allows_tool("list_directory"));
+
+        let no_tools = ctx.subagent_context(Some(vec![]), vec![]);
+        assert!(!no_tools.allows_tool("read_file"));
+        assert!(!no_tools.allows_tool("list_directory"));
+
+        let inherit = ctx.subagent_context(None, vec![]);
+        assert!(inherit.allows_tool("read_file"));
+        assert!(inherit.allows_tool("list_directory"));
+        assert!(!inherit.allows_tool("search_files"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_context_requested_allowlist_when_parent_has_none() {
+        let dir = temp_workspace("subagent-context-none");
+        let ctx = ToolContext::new(dir.clone(), true);
+        let child = ctx.subagent_context(Some(vec!["read_file".into()]), vec![]);
+        assert!(child.allows_tool("read_file"));
+        assert!(!child.allows_tool("list_directory"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
