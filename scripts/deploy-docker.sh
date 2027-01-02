@@ -29,16 +29,16 @@ sudo systemctl daemon-reload
 sudo systemctl enable erza-docker.service
 
 # Build the container image on the VPS.
-docker build -t "$IMAGE" -f "$REPO/Dockerfile" "$REPO"
+kiri build --builder buildkit -t "$IMAGE" -f "$REPO/Dockerfile" "$REPO"
 
 # Restart the service; the launcher (re)creates the container with the
 # new image and waits for the daemon health.
 sudo systemctl restart erza-docker.service
 
 # The launcher already waited for /health via docker exec; double-check.
-if ! docker exec erza curl -sf -m 2 http://127.0.0.1:4319/health >/dev/null 2>&1; then
+if ! kiri exec erza curl -sf -m 2 http://127.0.0.1:4319/health >/dev/null 2>&1; then
   echo "deploy-docker: container erza did not become healthy" >&2
-  docker logs erza || true
+  kiri logs erza || true
   exit 1
 fi
 echo "deploy-docker: OK (image=$IMAGE, container=erza)"

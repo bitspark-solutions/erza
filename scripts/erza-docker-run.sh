@@ -4,7 +4,7 @@
 # container runs the daemon with /var/lib/erza mounted at /var/lib/erza
 # (the VPS config.toml sets runtime.data_dir = "/var/lib/erza"); the
 # daemon binds loopback-only inside the container, so it is probed via
-# `docker exec` (curl is present in the image).
+# `kiri exec` (curl is present in the image).
 #
 # Install: cp scripts/erza-docker-run.sh /usr/local/bin/erza-docker-run.sh && chmod 0755 /usr/local/bin/erza-docker-run.sh
 # Env overrides: ERZA_SECRETS_FILE (default /var/lib/erza/secrets.enc.env),
@@ -54,13 +54,13 @@ while IFS='=' read -r key value || [ -n "${key:-}" ]; do
 done < <(sops -d --output-type dotenv "$SECRETS_FILE")
 
 # (Re)create the container so a rebuilt image is picked up.
-docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+kiri rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
 # Pass the decrypted ERZA_* env vars to the container via --env-file.
 envfile="$(mktemp)"
 env | grep -E '^(ERZA_[A-Za-z_]+)=' > "$envfile"
 
-docker run -d --name "$CONTAINER_NAME" \
+kiri run -d --name "$CONTAINER_NAME" \
   --restart unless-stopped \
   --user "$RUN_USER" \
   -v "$DATA_HOST:$DATA_CONTAINER" \
@@ -69,11 +69,11 @@ docker run -d --name "$CONTAINER_NAME" \
   "$IMAGE"
 
 # Wait for the daemon health endpoint. Inside the container the daemon
-# binds 127.0.0.1:4319 (loopback only); docker exec shares the container's
+# binds 127.0.0.1:4319 (loopback only); kiri exec shares the container's
 # network namespace, so the probe works without publishing ports.
 healthy=0
 for _ in $(seq 1 30); do
-  if docker exec "$CONTAINER_NAME" curl -sf -m 2 http://127.0.0.1:4319/health >/dev/null 2>&1; then
+  if kiri exec "$CONTAINER_NAME" curl -sf -m 2 http://127.0.0.1:4319/health >/dev/null 2>&1; then
     healthy=1
     break
   fi
@@ -81,7 +81,7 @@ for _ in $(seq 1 30); do
 done
 if [ "$healthy" != "1" ]; then
   echo "erza-docker-run: container did not become healthy" >&2
-  docker logs "$CONTAINER_NAME" || true
+  kiri logs "$CONTAINER_NAME" || true
   exit 1
 fi
-echo "erza-docker-run: container $CONTAINER_NAME healthy: $(docker exec "$CONTAINER_NAME" curl -sf -m 2 http://127.0.0.1:4319/health)"
+echo "erza-docker-run: container $CONTAINER_NAME healthy: $(kiri exec "$CONTAINER_NAME" curl -sf -m 2 http://127.0.0.1:4319/health)"
