@@ -19,9 +19,10 @@ RUN cargo build --release -p erza-cli
 
 FROM debian:bookworm-slim
 # curl is installed only so container health checks can run via
-# `docker exec` (the daemon itself stays loopback-only).
+# `docker exec` (the daemon itself stays loopback-only). bubblewrap is
+# installed for opt-in `runtime.shell_sandbox = "bwrap"` (Phase 7).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl \
+ && apt-get install -y --no-install-recommends curl bubblewrap \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 erza \
  && useradd --uid 10001 --gid erza --create-home erza

@@ -13,7 +13,7 @@ use erza_storage::{
     migrate_sqlite_to_postgres, AuditQuery, PostgresStorage, RunTurnClaim, SqliteStorage, Storage,
 };
 use approvals::{ApprovalQueue, QueueApprover};
-use erza_tools::{default_registry, Approver, ToolContext};
+use erza_tools::{default_registry, Approver, SandboxMode, ToolContext};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -331,10 +331,13 @@ fn open_storage(cfg: &Config) -> Result<Arc<dyn Storage>> {
 /// Base tool context: workspace jail + write policy + per-profile tool policy
 /// (ADR-0007). No approver installed yet.
 fn base_tool_context(cfg: &Config) -> ToolContext {
-    ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools).with_tool_policy(
-        cfg.runtime.allowed_tools.clone(),
-        cfg.runtime.denied_tools.clone(),
-    )
+    let sandbox = SandboxMode::parse(&cfg.runtime.shell_sandbox).unwrap_or(SandboxMode::None);
+    ToolContext::new(cfg.runtime.workspace.clone(), cfg.runtime.allow_write_tools)
+        .with_tool_policy(
+            cfg.runtime.allowed_tools.clone(),
+            cfg.runtime.denied_tools.clone(),
+        )
+        .with_sandbox(sandbox)
 }
 
 struct StdinApprover;

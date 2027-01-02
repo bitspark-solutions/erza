@@ -5,7 +5,7 @@
 //! New files resolve their parent directory the same way. Secret-bearing files
 //! (`.env`, key material, credential stores) are never readable by tools.
 
-use crate::registry::{Permission, Tool, ToolContext, ToolOutput, ToolRegistry};
+use crate::registry::{Permission, SandboxMode, Tool, ToolContext, ToolOutput, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -501,8 +501,13 @@ impl Tool for RunCommand {
             .unwrap_or(60)
             .clamp(1, 300);
 
-        let mut cmd = tokio::process::Command::new(command);
-        cmd.args(&argv)
+        let (program, proc_args) =
+            match build_invocation(ctx.sandbox, &ctx.workspace, &cwd, command, &argv) {
+                Ok(v) => v,
+                Err(e) => return ToolOutput::error(e),
+            };
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(&proc_args)
             .current_dir(&cwd)
             .env_clear()
             .kill_on_drop(true)
@@ -516,7 +521,9 @@ impl Tool for RunCommand {
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return ToolOutput::error(format!("cannot start '{command}': {e}"));
+                return ToolOutput::error(format!(
+                    "cannot start '{command}' via '{program}': {e}"
+                ));
             }
         };
         match tokio::time::timeout(
@@ -540,6 +547,51 @@ impl Tool for RunCommand {
             Err(_) => ToolOutput::error(format!(
                 "command '{command}' timed out after {timeout_secs}s and was terminated"
             )),
+        }
+    }
+}
+
+/// Build the final program/argv for a shell tool call. `Bwrap` wraps the
+/// command in bubblewrap with a read-only root, isolated `/dev`, `/proc`, and
+/// `/tmp`, and a read-write bind of the workspace; non-Linux fails closed.
+fn build_invocation(
+    mode: SandboxMode,
+    workspace: &Path,
+    cwd: &Path,
+    command: &str,
+    argv: &[String],
+) -> std::result::Result<(String, Vec<String>), String> {
+    match mode {
+        SandboxMode::None => Ok((command.to_string(), argv.to_vec())),
+        SandboxMode::Bwrap => {
+            if !cfg!(target_os = "linux") {
+                return Err("shell_sandbox=\"bwrap\" requires Linux".to_string());
+            }
+            let ws = workspace.to_string_lossy().into_owned();
+            let cwd = cwd.to_string_lossy().into_owned();
+            let mut args: Vec<String> = vec![
+                "--die-with-parent".into(),
+                "--unshare-all".into(),
+                "--new-session".into(),
+                "--ro-bind".into(),
+                "/".into(),
+                "/".into(),
+                "--dev".into(),
+                "/dev".into(),
+                "--proc".into(),
+                "/proc".into(),
+                "--tmpfs".into(),
+                "/tmp".into(),
+                "--bind".into(),
+                ws.clone(),
+                ws,
+                "--chdir".into(),
+                cwd,
+                "--".into(),
+                command.to_string(),
+            ];
+            args.extend(argv.iter().cloned());
+            Ok(("bwrap".to_string(), args))
         }
     }
 }
@@ -688,6 +740,55 @@ mod tests {
         assert!(out.is_error);
         assert!(out.content.contains("permission denied"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_mode_parse_and_as_str_round_trip() {
+        assert_eq!(SandboxMode::parse("none"), Some(SandboxMode::None));
+        assert_eq!(SandboxMode::parse("bwrap"), Some(SandboxMode::Bwrap));
+        assert_eq!(SandboxMode::parse("firejail"), None);
+        assert_eq!(SandboxMode::None.as_str(), "none");
+        assert_eq!(SandboxMode::Bwrap.as_str(), "bwrap");
+        assert_eq!(ToolContext::new(PathBuf::from("."), true).sandbox, SandboxMode::None);
+    }
+
+    #[test]
+    fn sandbox_invocation_passthrough_and_bwrap_wrapper() {
+        let ws = PathBuf::from("/workspace");
+        let cwd = ws.join("sub");
+        let argv = vec!["--version".to_string(), "x y".to_string()];
+
+        let (program, args) =
+            build_invocation(SandboxMode::None, &ws, &cwd, "git", &argv).unwrap();
+        assert_eq!(program, "git");
+        assert_eq!(args, argv);
+
+        let result = build_invocation(SandboxMode::Bwrap, &ws, &cwd, "git", &argv);
+        if cfg!(target_os = "linux") {
+            let (program, args) = result.expect("bwrap invocation on Linux");
+            assert_eq!(program, "bwrap");
+            assert!(args.contains(&"--die-with-parent".to_string()));
+            assert!(args.contains(&"--unshare-all".to_string()));
+            assert!(args.contains(&"--new-session".to_string()));
+            let pos = |needle: &str| args.iter().position(|a| a == needle).unwrap();
+            assert_eq!(
+                &args[pos("--bind")..pos("--bind") + 3],
+                ["--bind", "/workspace", "/workspace"]
+            );
+            assert_eq!(
+                &args[pos("--chdir")..pos("--chdir") + 2],
+                ["--chdir", "/workspace/sub"]
+            );
+            let sep = pos("--");
+            assert_eq!(
+                &args[sep + 1..],
+                ["git", "--version", "x y"],
+                "wrapper must pass argv verbatim without shell interpolation"
+            );
+        } else {
+            let err = result.expect_err("bwrap must fail closed off Linux");
+            assert!(err.contains("bwrap") && err.contains("Linux"), "err: {err}");
+        }
     }
 
     #[tokio::test]

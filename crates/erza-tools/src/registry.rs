@@ -22,6 +22,37 @@ pub enum Permission {
     Write,
 }
 
+/// OS-level shell sandbox mode for `run_command` (Phase 7). `Bwrap` wraps the
+/// command with bubblewrap on Linux and fails closed elsewhere/unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    None,
+    Bwrap,
+}
+
+impl Default for SandboxMode {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl SandboxMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "bwrap" => Some(Self::Bwrap),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bwrap => "bwrap",
+        }
+    }
+}
+
 /// Execution context handed to every tool: the workspace jail + write consent.
 /// Write policy (ADR-0007): pre-approved via `allow_write`, else each call may
 /// be approved by the operator through `approver`, else denied.
@@ -31,6 +62,7 @@ pub struct ToolContext {
     pub approver: Option<Arc<dyn Approver>>,
     allowed_tools: Option<HashSet<String>>,
     denied_tools: HashSet<String>,
+    pub sandbox: SandboxMode,
 }
 
 impl Clone for ToolContext {
@@ -41,6 +73,7 @@ impl Clone for ToolContext {
             approver: self.approver.clone(),
             allowed_tools: self.allowed_tools.clone(),
             denied_tools: self.denied_tools.clone(),
+            sandbox: self.sandbox,
         }
     }
 }
@@ -53,6 +86,7 @@ impl std::fmt::Debug for ToolContext {
             .field("approver_present", &self.approver.is_some())
             .field("allowed_tools", &self.allowed_tools)
             .field("denied_tools", &self.denied_tools)
+            .field("sandbox", &self.sandbox)
             .finish()
     }
 }
@@ -65,10 +99,15 @@ impl ToolContext {
             approver: None,
             allowed_tools: None,
             denied_tools: HashSet::new(),
+            sandbox: SandboxMode::None,
         }
     }
     pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
         self.approver = Some(approver);
+        self
+    }
+    pub fn with_sandbox(mut self, sandbox: SandboxMode) -> Self {
+        self.sandbox = sandbox;
         self
     }
     /// Per-profile tool policy: a non-empty `allowed` list is an allowlist

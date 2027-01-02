@@ -34,6 +34,9 @@ audit_retention_days = 90
 # Daemon prompt-mode approvals wait this many seconds for
 # GET /approvals + POST /approvals/{id} before denying.
 daemon_approval_timeout_secs = 60
+# OS-level shell sandbox for run_command: "none" (default) or "bwrap"
+# (bubblewrap on Linux; fails closed when bwrap is unavailable/unsupported).
+shell_sandbox = "none"
 
 [logging]
 level = "info"

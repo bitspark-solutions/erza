@@ -5,4 +5,6 @@ pub mod builtin;
 pub mod registry;
 
 pub use builtin::default_registry;
-pub use registry::{Approver, Permission, Tool, ToolContext, ToolOutput, ToolRegistry};
+pub use registry::{
+    Approver, Permission, SandboxMode, Tool, ToolContext, ToolOutput, ToolRegistry,
+};

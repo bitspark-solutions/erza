@@ -109,6 +109,14 @@ pub struct RuntimeConfig {
     /// approvals left unresolved longer than this are denied. Must be >= 1.
     #[serde(default = "default_daemon_approval_timeout_secs")]
     pub daemon_approval_timeout_secs: u64,
+    /// OS-level shell sandbox mode (Phase 7): "none" (default) or "bwrap"
+    /// (bubblewrap on Linux; fails closed when unavailable/unsupported).
+    #[serde(default = "default_shell_sandbox")]
+    pub shell_sandbox: String,
+}
+
+fn default_shell_sandbox() -> String {
+    "none".to_string()
 }
 
 fn default_audit_retention_days() -> u64 {
@@ -291,6 +299,7 @@ impl Config {
                 denied_tools: Vec::new(),
                 audit_retention_days: default_audit_retention_days(),
                 daemon_approval_timeout_secs: default_daemon_approval_timeout_secs(),
+                shell_sandbox: default_shell_sandbox(),
             },
             logging: LoggingConfig::default(),
             collab: CollabConfig::default(),
@@ -358,6 +367,11 @@ impl Config {
         }
         if let Ok(v) = std::env::var("ERZA_COLLAB_DRY_RUN") {
             self.collab.dry_run = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("ERZA_SHELL_SANDBOX") {
+            if !v.is_empty() {
+                self.runtime.shell_sandbox = v;
+            }
         }
     }
 
@@ -436,6 +450,12 @@ impl Config {
                 "runtime.daemon_approval_timeout_secs must be >= 1".into(),
             ));
         }
+        if !matches!(self.runtime.shell_sandbox.as_str(), "none" | "bwrap") {
+            return Err(CoreError::Config(format!(
+                "runtime.shell_sandbox must be 'none' or 'bwrap', got '{}'",
+                self.runtime.shell_sandbox
+            )));
+        }
         Ok(())
     }
 
@@ -474,7 +494,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={} daemon_approval_timeout={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={} daemon_approval_timeout={} shell_sandbox={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -495,6 +515,7 @@ impl Config {
             self.runtime.daemon_max_prompt_chars,
             self.runtime.daemon_max_concurrent_runs,
             self.runtime.daemon_approval_timeout_secs,
+            self.runtime.shell_sandbox,
             self.runtime.max_turns,
             self.provider.streaming,
             self.provider.prompt_caching,
@@ -663,6 +684,36 @@ mod tests {
             err.to_string().contains("daemon_approval_timeout_secs"),
             "err: {err}"
         );
+    }
+
+    #[test]
+    fn shell_sandbox_defaults_parses_and_validates() {
+        let minimal = r#"
+            [agent]
+            name = "Erza"
+            profile_id = "erza"
+            [provider]
+            name = "mock"
+            base_url = ""
+            model = "mock-model"
+            [runtime]
+            data_dir = "data"
+            workspace = "ws"
+        "#;
+        let cfg: Config = toml::from_str(minimal).expect("parse minimal");
+        assert_eq!(cfg.runtime.shell_sandbox, "none");
+
+        let custom = minimal.replace(
+            "workspace = \"ws\"",
+            "workspace = \"ws\"\nshell_sandbox = \"bwrap\"",
+        );
+        let cfg: Config = toml::from_str(&custom).expect("parse custom");
+        assert_eq!(cfg.runtime.shell_sandbox, "bwrap");
+
+        let mut cfg = Config::default_for(PathBuf::from("data"));
+        cfg.runtime.shell_sandbox = "firejail".into();
+        let err = cfg.validate().expect_err("invalid sandbox must fail");
+        assert!(err.to_string().contains("shell_sandbox"), "err: {err}");
     }
 
     #[test]
