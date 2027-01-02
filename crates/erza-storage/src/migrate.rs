@@ -604,6 +604,69 @@ fn copy_scheduled_jobs(
     })
 }
 
+fn copy_audit_log(
+    conn: &Connection,
+    tx: &mut postgres::Transaction<'_>,
+) -> Result<TableMigration> {
+    if !sqlite_table_exists(conn, "audit_log")? {
+        return Ok(TableMigration {
+            table: "audit_log",
+            source: 0,
+            inserted: 0,
+            target: 0,
+        });
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at
+             FROM audit_log",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(sqlite_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
+    let mut inserted = 0u64;
+    for (id, profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at) in &rows
+    {
+        inserted += tx
+            .execute(
+                "INSERT INTO audit_log (id, profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    id,
+                    profile_id,
+                    session_id,
+                    event_type,
+                    tool_name,
+                    call_id,
+                    detail_json,
+                    created_at,
+                ],
+            )
+            .map_err(pg_err)?;
+    }
+    Ok(TableMigration {
+        table: "audit_log",
+        source: rows.len() as i64,
+        inserted,
+        target: 0,
+    })
+}
+
 /// Runs the migration on a dedicated thread. The sync `postgres` client builds
 /// its own Tokio runtime, so connecting from inside the CLI's async runtime
 /// would panic; a plain thread keeps migration callable from both sync and
@@ -645,6 +708,7 @@ fn migrate_on_thread(sqlite_path: &Path, database_url: &str) -> Result<Migration
         copy_memory_items(&conn, &mut tx)?,
         copy_outbox_events(&conn, &mut tx)?,
         copy_scheduled_jobs(&conn, &mut tx)?,
+        copy_audit_log(&conn, &mut tx)?,
     ];
     tx.batch_execute(
         "SELECT setval(pg_get_serial_sequence('messages', 'id'),
@@ -652,7 +716,10 @@ fn migrate_on_thread(sqlite_path: &Path, database_url: &str) -> Result<Migration
                        (SELECT MAX(id) FROM messages) IS NOT NULL);
          SELECT setval(pg_get_serial_sequence('usage_records', 'id'),
                        COALESCE((SELECT MAX(id) FROM usage_records), 1),
-                       (SELECT MAX(id) FROM usage_records) IS NOT NULL);",
+                       (SELECT MAX(id) FROM usage_records) IS NOT NULL);
+         SELECT setval(pg_get_serial_sequence('audit_log', 'id'),
+                       COALESCE((SELECT MAX(id) FROM audit_log), 1),
+                       (SELECT MAX(id) FROM audit_log) IS NOT NULL);",
     )
     .map_err(pg_err)?;
     tx.commit().map_err(pg_err)?;

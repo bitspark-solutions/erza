@@ -1,7 +1,9 @@
 use erza_core::{Message, ToolCall, Usage};
 use erza_storage::migrate_sqlite_to_postgres;
 use erza_storage::run_turns::{RunTurnClaim, RUN_TURN_STALE_SECS};
-use erza_storage::{PostgresStorage, SqliteStorage, Storage, StorageError};
+use erza_storage::{
+    AuditQuery, NewAuditEvent, PostgresStorage, SqliteStorage, Storage, StorageError,
+};
 use std::sync::{Arc, Barrier, Mutex};
 
 static DB_LOCK: Mutex<()> = Mutex::new(());
@@ -15,7 +17,7 @@ fn pg_url() -> Option<String> {
 fn truncate(url: &str) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     client
-        .batch_execute("TRUNCATE profiles, sessions, messages, tool_calls, usage_records, memory_items, outbox_events, scheduled_jobs, run_turns RESTART IDENTITY CASCADE")
+        .batch_execute("TRUNCATE profiles, sessions, messages, tool_calls, usage_records, memory_items, outbox_events, scheduled_jobs, run_turns, audit_log RESTART IDENTITY CASCADE")
         .unwrap();
 }
 
@@ -262,16 +264,121 @@ fn schema_upgrades_existing_database_idempotently() {
             .map(|r| r.get(0))
             .collect()
     };
-    assert_eq!(versions(&mut raw), vec![1, 2]);
+    assert_eq!(versions(&mut raw), vec![1, 2, 3]);
     // Simulate a pre-P12.4 v1 database, then verify open upgrades it.
-    raw.batch_execute("DROP TABLE run_turns; DELETE FROM schema_migrations WHERE version = 2;")
-        .unwrap();
+    raw.batch_execute(
+        "DROP TABLE run_turns; DROP TABLE audit_log; DELETE FROM schema_migrations WHERE version IN (2, 3);",
+    )
+    .unwrap();
     assert_eq!(versions(&mut raw), vec![1]);
     let s = PostgresStorage::open(&url, "erza", "Erza").unwrap();
-    assert_eq!(versions(&mut raw), vec![1, 2]);
+    assert_eq!(versions(&mut raw), vec![1, 2, 3]);
+    let audit_table: i64 = raw
+        .query_one(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'audit_log'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(audit_table, 1);
     drop(s);
     let _s = PostgresStorage::open(&url, "erza", "Erza").unwrap();
-    assert_eq!(versions(&mut raw), vec![1, 2]);
+    assert_eq!(versions(&mut raw), vec![1, 2, 3]);
+}
+
+#[test]
+fn audit_log_append_list_filter_and_prune() {
+    let Some((storage, _guard)) = fresh_postgres() else {
+        return;
+    };
+    let sid = storage.create_session("erza", "audit").unwrap();
+    let first = storage
+        .append_audit_event(
+            &NewAuditEvent::new("erza", "tool.call")
+                .session(sid.clone())
+                .tool("read_file", Some("c1".into()))
+                .detail(serde_json::json!({"is_error": false})),
+        )
+        .unwrap();
+    let second = storage
+        .append_audit_event(
+            &NewAuditEvent::new("erza", "approval.decision")
+                .tool("write_file", Some("c2".into()))
+                .detail(serde_json::json!({"outcome": "approved"})),
+        )
+        .unwrap();
+    storage
+        .append_audit_event(&NewAuditEvent::new("other", "tool.call"))
+        .unwrap();
+
+    let all = storage
+        .list_audit_log("erza", &AuditQuery::default())
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, second);
+    assert_eq!(all[1].id, first);
+    assert_eq!(all[1].detail, serde_json::json!({"is_error": false}));
+
+    let by_type = storage
+        .list_audit_log(
+            "erza",
+            &AuditQuery {
+                event_type: Some("approval.decision".into()),
+                ..AuditQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_type.len(), 1);
+    assert_eq!(by_type[0].id, second);
+
+    let by_tool = storage
+        .list_audit_log(
+            "erza",
+            &AuditQuery {
+                tool_name: Some("read_file".into()),
+                ..AuditQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_tool.len(), 1);
+    assert_eq!(by_tool[0].id, first);
+
+    let limited = storage
+        .list_audit_log(
+            "erza",
+            &AuditQuery {
+                limit: 1,
+                ..AuditQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].id, second);
+
+    assert!(storage
+        .list_audit_log(
+            "erza",
+            &AuditQuery {
+                since_ts: Some(i64::MAX),
+                ..AuditQuery::default()
+            },
+        )
+        .unwrap()
+        .is_empty());
+
+    let removed = storage.prune_audit_log("erza", i64::MAX).unwrap();
+    assert_eq!(removed, 2);
+    assert!(storage
+        .list_audit_log("erza", &AuditQuery::default())
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage
+            .list_audit_log("other", &AuditQuery::default())
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -500,6 +607,13 @@ fn migration_copies_all_tables_and_is_idempotent() {
             101,
         )
         .unwrap();
+        s.append_audit_event(
+            &NewAuditEvent::new("erza", "tool.call")
+                .session(sid.clone())
+                .tool("read_file", Some("call-1".into()))
+                .detail(serde_json::json!({"is_error": false})),
+        )
+        .unwrap();
     }
     let _ = PostgresStorage::open(&url, "erza", "Erza").unwrap();
     truncate(&url);
@@ -518,6 +632,7 @@ fn migration_copies_all_tables_and_is_idempotent() {
     assert_eq!(inserted["outbox_events"], 2); // session.created + memory.added
     assert_eq!(inserted["scheduled_jobs"], 1);
     assert_eq!(inserted["run_turns"], 1);
+    assert_eq!(inserted["audit_log"], 1);
     let s2 = PostgresStorage::open(&url, "erza", "Erza").unwrap();
     let sessions = s2.list_sessions("erza").unwrap();
     assert_eq!(sessions.len(), 1);
@@ -530,6 +645,11 @@ fn migration_copies_all_tables_and_is_idempotent() {
             .len(),
         1
     );
+    let migrated_audit = s2
+        .list_audit_log("erza", &AuditQuery::default())
+        .unwrap();
+    assert_eq!(migrated_audit.len(), 1);
+    assert_eq!(migrated_audit[0].tool_name.as_deref(), Some("read_file"));
     // Migrated run_turn results replay on Postgres.
     assert_eq!(
         s2.claim_run_turn(&sessions[0].id, 1, 102).unwrap(),

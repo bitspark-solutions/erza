@@ -2,6 +2,7 @@
 //! Postgres backends. Callers hold `Arc<dyn Storage>`; backend details stay
 //! behind the concrete implementations.
 
+use crate::audit::{AuditEntry, AuditQuery, NewAuditEvent};
 use crate::db::{Result, SqliteStorage};
 use crate::memory::MemoryItem;
 use crate::outbox::OutboxEvent;
@@ -199,6 +200,13 @@ pub trait Storage: Send + Sync {
     /// Release a pending claim after a failed turn so retries can execute;
     /// completed results are never removed.
     fn release_run_turn(&self, session_id: &str, turn_seq: i64) -> Result<()>;
+
+    /// Append one security audit event (append-only; returns new row id).
+    fn append_audit_event(&self, event: &NewAuditEvent) -> Result<i64>;
+    /// List audit events for a profile newest-first with optional filters.
+    fn list_audit_log(&self, profile_id: &str, query: &AuditQuery) -> Result<Vec<AuditEntry>>;
+    /// Delete audit events for a profile at or before `before_ts` (retention).
+    fn prune_audit_log(&self, profile_id: &str, before_ts: i64) -> Result<u64>;
 }
 
 impl Storage for SqliteStorage {
@@ -354,6 +362,18 @@ impl Storage for SqliteStorage {
 
     fn release_run_turn(&self, session_id: &str, turn_seq: i64) -> Result<()> {
         self.release_run_turn_impl(session_id, turn_seq)
+    }
+
+    fn append_audit_event(&self, event: &NewAuditEvent) -> Result<i64> {
+        self.append_audit_event_impl(event)
+    }
+
+    fn list_audit_log(&self, profile_id: &str, query: &AuditQuery) -> Result<Vec<AuditEntry>> {
+        self.list_audit_log_impl(profile_id, query)
+    }
+
+    fn prune_audit_log(&self, profile_id: &str, before_ts: i64) -> Result<u64> {
+        self.prune_audit_log_impl(profile_id, before_ts)
     }
 }
 

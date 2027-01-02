@@ -3,6 +3,7 @@
 //! trait is implemented by SQLite and PostgreSQL backends (ADR-0002); SQLite
 //! uses rusqlite behind a Mutex with WAL mode and foreign keys on.
 
+pub mod audit;
 pub mod db;
 pub mod memory;
 pub mod migrate;
@@ -13,6 +14,7 @@ pub mod schedules;
 pub mod sessions;
 pub mod storage;
 
+pub use audit::{AuditEntry, AuditQuery, NewAuditEvent};
 pub use db::{SqliteStorage, StorageError};
 pub use memory::MemoryItem;
 pub use migrate::{migrate_sqlite_to_postgres, MigrationReport, TableMigration};

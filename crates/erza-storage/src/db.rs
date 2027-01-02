@@ -129,7 +129,24 @@ CREATE TABLE IF NOT EXISTS run_turns (
 CREATE INDEX IF NOT EXISTS idx_run_turns_status ON run_turns(status, claimed_at);
 "#;
 
-const SCHEMA_VERSION: i64 = 2;
+/// Schema v3 (Phase 7): append-only audit log with no session FK so rows
+/// survive session deletion. Pruning is explicit and profile-scoped.
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id TEXT NOT NULL,
+    session_id TEXT,
+    event_type TEXT NOT NULL,
+    tool_name TEXT,
+    call_id TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_profile_created ON audit_log(profile_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_profile_type ON audit_log(profile_id, event_type, created_at DESC);
+"#;
+
+const SCHEMA_VERSION: i64 = 3;
 
 pub struct SqliteStorage {
     pub(crate) conn: Mutex<rusqlite::Connection>,
@@ -154,6 +171,7 @@ pub(crate) fn now() -> i64 {
 fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_V1)?;
     conn.execute_batch(SCHEMA_V2)?;
+    conn.execute_batch(SCHEMA_V3)?;
     conn.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
     Ok(())
 }
@@ -299,6 +317,14 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(tables, 1);
+            let audit: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'audit_log'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(audit, 1);
         };
         let s = SqliteStorage::open(&db, "erza", "Erza").unwrap();
         check(&s);

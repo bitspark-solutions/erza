@@ -3,6 +3,7 @@
 //! every `Storage` method sends a closure over an mpsc channel and waits for
 //! the reply. This keeps the synchronous trait while avoiding nested runtimes.
 
+use crate::audit::{AuditEntry, AuditQuery, NewAuditEvent};
 use crate::db::{now, Result, StorageError};
 use crate::memory::MemoryItem;
 use crate::outbox::{OutboxEvent, MAX_ATTEMPTS};
@@ -126,6 +127,26 @@ VALUES (2, (EXTRACT(EPOCH FROM now()))::BIGINT)
 ON CONFLICT (version) DO NOTHING;
 "#;
 
+/// Schema v3 (Phase 7): append-only audit log with no session FK so rows
+/// survive session deletion. Pruning is explicit and profile-scoped.
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    session_id TEXT,
+    event_type TEXT NOT NULL,
+    tool_name TEXT,
+    call_id TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_profile_created ON audit_log(profile_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_profile_type ON audit_log(profile_id, event_type, created_at DESC);
+INSERT INTO schema_migrations (version, applied_at)
+VALUES (3, (EXTRACT(EPOCH FROM now()))::BIGINT)
+ON CONFLICT (version) DO NOTHING;
+"#;
+
 type Job = Box<dyn FnOnce(&mut WorkerState) + Send>;
 
 pub struct PostgresStorage {
@@ -229,7 +250,8 @@ pub(crate) fn connect_client(database_url: &str) -> Result<postgres::Client> {
 
 pub(crate) fn ensure_schema(client: &mut postgres::Client) -> Result<()> {
     client.batch_execute(SCHEMA_V1).map_err(pg_err)?;
-    client.batch_execute(SCHEMA_V2).map_err(pg_err)
+    client.batch_execute(SCHEMA_V2).map_err(pg_err)?;
+    client.batch_execute(SCHEMA_V3).map_err(pg_err)
 }
 
 pub(crate) fn seed_profile(
@@ -1055,6 +1077,89 @@ impl Storage for PostgresStorage {
                 )
                 .map_err(pg_err)?;
             Ok(())
+        })
+    }
+
+    fn append_audit_event(&self, event: &NewAuditEvent) -> Result<i64> {
+        let profile_id = event.profile_id.clone();
+        let session_id = event.session_id.clone();
+        let event_type = event.event_type.clone();
+        let tool_name = event.tool_name.clone();
+        let call_id = event.call_id.clone();
+        let detail_json = event.detail.to_string();
+        let created_at = now();
+        self.with_client(move |client| {
+            let id: i64 = client
+                .query_one(
+                    "INSERT INTO audit_log (profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     RETURNING id",
+                    &[
+                        &profile_id,
+                        &session_id,
+                        &event_type,
+                        &tool_name,
+                        &call_id,
+                        &detail_json,
+                        &created_at,
+                    ],
+                )
+                .map_err(pg_err)?
+                .get(0);
+            Ok(id)
+        })
+    }
+
+    fn list_audit_log(&self, profile_id: &str, query: &AuditQuery) -> Result<Vec<AuditEntry>> {
+        let profile_id = profile_id.to_string();
+        let event_type = query.event_type.clone();
+        let tool_name = query.tool_name.clone();
+        let since_ts = query.since_ts;
+        let limit = query.limit.max(1) as i64;
+        self.with_client(move |client| {
+            let rows = client
+                .query(
+                    "SELECT id, profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at
+                     FROM audit_log
+                     WHERE profile_id = $1
+                       AND ($2::TEXT IS NULL OR event_type = $2)
+                       AND ($3::TEXT IS NULL OR tool_name = $3)
+                       AND ($4::BIGINT IS NULL OR created_at >= $4)
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT $5",
+                    &[&profile_id, &event_type, &tool_name, &since_ts, &limit],
+                )
+                .map_err(pg_err)?;
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    let detail_json: String = r.get(6);
+                    AuditEntry {
+                        id: r.get(0),
+                        profile_id: r.get(1),
+                        session_id: r.get(2),
+                        event_type: r.get(3),
+                        tool_name: r.get(4),
+                        call_id: r.get(5),
+                        detail: serde_json::from_str(&detail_json)
+                            .unwrap_or(serde_json::Value::Null),
+                        created_at: r.get(7),
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn prune_audit_log(&self, profile_id: &str, before_ts: i64) -> Result<u64> {
+        let profile_id = profile_id.to_string();
+        self.with_client(move |client| {
+            let removed = client
+                .execute(
+                    "DELETE FROM audit_log WHERE profile_id = $1 AND created_at <= $2",
+                    &[&profile_id, &before_ts],
+                )
+                .map_err(pg_err)?;
+            Ok(removed)
         })
     }
 }
