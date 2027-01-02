@@ -1,15 +1,15 @@
 # Erza Runtime roadmap
 
-Status as of 2027-01-02 (Phase 7 residual hardening completed; see
-`worklogs/2027-01-02_*_phase7-residual-hardening.md` and the earlier truth-up
-worklogs):
+Status as of 2027-01-02 (Phase 7 residual hardening and Phase 11 subagents
+completed; see `worklogs/2027-01-02_*`):
 **core runtime is implemented and tested;
 Phase 12 scale-out is in progress.** Phases 0–10 and 13 are complete in
 code/tests (live/provider and VPS checks remain documentary, as noted);
-Phase 11 remains intentionally trigger/owner-scoped, and Phase 12 has
-P12.0/P12.1/P12.4 complete, P12.2 manifests ready with cluster apply pending,
-P12.3 storage layer shipped with cluster rollout pending, and P12.5–P12.9 not
-started. Phase definitions per spec §11.
+Phase 11 is now partial with scheduler + subagents done and the remaining
+items trigger/owner-scoped, and Phase 12 has P12.0/P12.1/P12.4 complete,
+P12.2 manifests ready with cluster apply pending, P12.3 storage layer shipped
+with cluster rollout pending, and P12.5–P12.9 not started. Phase definitions
+per spec §11.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -24,7 +24,7 @@ started. Phase definitions per spec §11.
 | 8 — Erza identity | Built-in core identity, coordinator skills, dry-run scenarios | ✅ Done: identity compiled into the core system prompt (`erza-agent::prompt`, no external SOUL.md) + example skill; `tests/scenarios.rs` dry-run e2e (write/shell denied by default, allowed writes jailed, memory recall, resume) |
 | 9 — Daemon & service | Long-running mode, health, local API, systemd/container | ✅ Done in code/tests + Docker production deployment: loopback API + token auth + graceful shutdown + hardening (413/429, access-log, limits in `/health`); VPS serves `erza-docker.service` (container, not legacy `erza.service`) with live `/run` recorded 2026-12-15 (documentary evidence in `docs/infrastructure.md`); `/run` now supports optional `turn_seq` idempotency (atomic claims, replay across restarts, 409 for concurrent pending, failed turn releases claim) |
 | 10 — Collaboration integrations | ClickUp, GitHub, Sana handoff, CI verification | ✅ Done in code/tests: outbox events (`session.created`/`memory.added`/`run.completed`), `erza events dispatch` (JSONL / HTTPS-or-loopback HTTP with auth, attempt tracking, 5-try dead-letter), `erza-core::collab` planners, `erza collab plan` (always dry-run preview), and real `erza collab send` (refuses `dry_run=true`, requires endpoint + token env var, POSTs JSON with bearer auth, bounded redacted errors). Loopback HTTP tests cover all three integrations and outbox dispatch/dead-letter. Live activation now needs only owner-provided endpoints/tokens and `dry_run = false`. |
-| 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | 🔶 Partial: scheduler done (`erza schedule` interval jobs run by daemon tick, e2e-proven; `docs/architecture/scheduler.md`). MCP client, plugins, subagents, browser, and multi-profile UX are absent. These are product/external-server-scoped (browser delivery is explicitly deferred to a future ADR-0010 decision); build only after owner scope/need is confirmed. |
+| 11 — Advanced | MCP, plugins, scheduler, subagents, browser, multi-profile UX | 🔶 Partial: scheduler done (`erza schedule` interval jobs run by daemon tick, e2e-proven; `docs/architecture/scheduler.md`). Subagents done (2027-01-02): `delegate_task` builtin behind a `SubagentRunner` seam; fresh persisted child session, isolated context, narrowed tool policy, explicit/clamped budget (`runtime.subagent_max_turns=4`, `runtime.subagent_max_tool_calls=8`), inherited approvals/sandbox, parent cancellation, summary-only result + `subagent.start`/`subagent.complete` audit events; child cannot recurse. MCP client, plugins, browser, and multi-profile UX remain absent and owner/trigger-scoped (browser delivery explicitly deferred to a future ADR-0010 decision). |
 | 12 — Scale-out (adopted, gated) | Kubernetes + Tilt; Temporal durable execution; Qdrant vector memory; Mem0 memory extraction; Graphify repository knowledge; Kafka event delivery | 🔶 P12.0 done (2026-12-21); P12.1 daemon-only compose/Tilt done (2026-12-31); P12.2 manifests + pinned overlay images + render check done, cluster apply pending/unverified; P12.3 storage layer done/tested/merged incl. review minors (reconnect classification, non-UTF-8 `POSTGRES_URL`, init backend output, test gaps, stale comments, RWO caveat), cluster rollout + workspace sharing + TLS connector remain pending; P12.4 Go Temporal worker fixed/tested/CI-wired, locally verified (signal→run→query, duplicate ignore, Cancel, worker restart), and extended with daemon `turn_seq` idempotency, `RunTurn` sending `turn_seq`, and ChatWorkflow continue-as-new state carry-over; normal-Docker compose inter-container e2e caveat noted; P12.5–P12.9 not started. See `docs/scale-out-plan.md`. |
 | 13 — Local UI harness | Native Rust desktop console for daemon sessions and prompts | ✅ MVP implemented in `apps/erza-ui` with ADR-0010: session list, prompt submit, transcript view, Aurora theme/custom chrome, headless CLI fallback, and 8 display-free helper unit tests. Browser delivery remains a separate future decision. |
 
@@ -45,9 +45,10 @@ the supersession note in ADR-0006.
 Full owner checklist for resource activation is **`docs/production-checklist.md`**.
 The list below separates code work from owner-provided resources/infrastructure.
 
-1. **Phase 11 scope/owner decisions:** MCP client, plugins, subagents,
-   browser, multi-profile UX. No concrete external server/spec exists yet;
-   browser delivery needs an owner decision (ADR-0010). Scheduler is done.
+1. **Phase 11 scope/owner decisions:** MCP client, plugins, browser,
+   multi-profile UX. No concrete external server/spec exists yet; browser
+   delivery needs an owner decision (ADR-0010). Scheduler and subagents are
+   done.
 2. **Phase 10 live activation (resources only):** set `[collab]` endpoints,
    token env vars (`ERZA_SANA_TOKEN`/`ERZA_CLICKUP_TOKEN`/`ERZA_GITHUB_TOKEN`),
    and `dry_run = false`; verify with `erza collab send` and

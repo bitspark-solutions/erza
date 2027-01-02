@@ -40,6 +40,25 @@ call. LLM-based summarization (Hermes-style compressor) is a future
 improvement behind the same seam; `erza usage` exposes recorded token
 analytics.
 
+## Subagents (Phase 11)
+
+`AgentSubagentRunner` (`subagent.rs`) implements the `erza-tools`
+`SubagentRunner` seam. `AgentLoop` injects the current `session_id` and
+cancellation watch into a per-call `ToolContext` clone before dispatch, so
+`delegate_task` forwards them to the runner. The runner creates a normal
+profile session titled `subagent: <preview>` (whitespace-normalized, redacted,
+60-char preview), clamps requested budgets to configured caps
+(`runtime.subagent_max_turns`, default 4; `runtime.subagent_max_tool_calls`,
+default 8; also bounded by parent limits), builds a child `AgentLoop` with a
+narrowed context and streaming disabled, and runs the task. Only the final
+summary + child session id return to the parent; the child transcript,
+messages, tool calls, usage, outbox events, and audit rows persist normally.
+`subagent.start`/`subagent.complete` audit rows carry parent/child session ids
+and budget/outcome metadata (errors redacted/capped). Failed or cancelled
+children keep their session (possibly empty) and return the child id; child
+contexts have no runner, so nested delegation is rejected. Parent
+`tool.call` audit detail remains the generic redacted args summary.
+
 ## Skills (`skills.rs`)
 
 Mirrors the upstream `skills/*/SKILL.md` convention: YAML-ish frontmatter

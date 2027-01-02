@@ -3,7 +3,8 @@
 This document covers **resource activation and role decisions**, not all
 remaining code work. The Erza core runtime is implemented for Phases 0–10 and
 13 (Phase 7 residual hardening completed 2027-01-02; opt-in bwrap sandbox needs
-Linux user namespaces), Phase 11 remains trigger/owner-scoped, and Phase 12
+Linux user namespaces), Phase 11 is partial (scheduler + subagents done; MCP,
+plugins, browser, multi-profile UX remain owner/trigger-scoped), and Phase 12
 scale-out is in progress (see `docs/roadmap.md`). The Phase 10 live send path (`erza collab send`) is now
 implemented and tested locally; endpoints/tokens + `dry_run = false` are now
 sufficient to activate it. Check items off in order and pair them with the

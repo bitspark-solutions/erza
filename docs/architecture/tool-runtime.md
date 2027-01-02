@@ -3,12 +3,14 @@
 ## Registry & dispatch (`erza-tools`)
 
 A tool declares: name, description, JSON input schema, required `Permission`
-(`Read` < `Write`), timeout (default 30s), and an async handler.
-`ToolRegistry::model_definitions(ctx)` exposes only tools the current context
-permits. `dispatch` enforces, in order: unknown-tool → tool error; permission
-→ tool error; timeout (`tokio::time::timeout`) → tool error; output secret
-redaction. Tool failures are returned as error tool-results to the model —
-they never crash the runtime.
+(`Read` < `Write`), optional `is_available(ctx)` availability gate, timeout
+(default 30s), and an async handler. `ToolRegistry::model_definitions(ctx)`
+exposes only tools the current context permits and that are available.
+`dispatch` enforces, in order: unknown-tool → tool error; profile tool policy →
+tool error; availability → tool error; permission → tool error; approval;
+timeout (`tokio::time::timeout`) → tool error; output secret redaction. Tool
+failures are returned as error tool-results to the model — they never crash
+the runtime.
 
 ## Built-in tools (Milestone 1)
 
@@ -21,6 +23,7 @@ they never crash the runtime.
 | `write_file` | Write | Create/overwrite inside workspace |
 | `apply_patch` | Write | Replace exactly one occurrence of `old_string`; ambiguous/absent → error |
 | `run_command` | Write | argv-only command (no shell) in workspace: cwd jail, env allowlist, 1–300s timeout w/ kill, 32 KiB output cap, structured exit code (ADR-0007) |
+| `delegate_task` | Read | Phase 11 subagent delegation: runs an isolated child session with omitted/narrowed tools + budgets, returns summary + child session id; advertised only when a `SubagentRunner` is wired |
 
 Write tools are hidden from the model and denied at dispatch unless
 `runtime.allow_write_tools=true`. Default generated config: **false**.
@@ -67,8 +70,24 @@ retention via `runtime.audit_retention_days`) trims old rows.
 <workspace> <workspace> --chdir <cwd> -- <command> <args...>`); non-Linux or
 spawn failure returns a tool error and never runs unsandboxed.
 
+## Subagents (Phase 11)
+
+`delegate_task` (`task`, optional `max_turns`, `max_tool_calls`,
+`allowed_tools`, `denied_tools`) is available only when `ToolContext` carries a
+`SubagentRunner` (or the listing flag). `ToolContext::subagent_context` narrows
+the parent policy: requested allowlists intersect the parent allowlist
+(`Some([])` allows no tools), denylists union, and workspace/write
+permission/approver/sandbox are inherited; the runner, session id,
+cancellation, and subagent availability are cleared so children cannot recurse.
+Arguments are validated (task 1..=8000 chars, budgets >=1, tool lists
+non-empty/unpadded) before any child session is created. Success output is
+`subagent completed (session <id>, turns=<n>, tool_calls=<n>):\n<summary>`
+(summary capped at 16 KiB); errors report `subagent failed (session <id>):
+<message>` when a child session exists. Registry redaction applies to the
+returned output.
+
 ## Not yet (later phases)
 
-MCP tools, browser tools.
+MCP tools, plugin-provided tools, browser tools.
 Tool results are always `Role::Tool` messages: untrusted data, never merged
 into system instructions (prompt-injection hygiene; see `security.md`).
