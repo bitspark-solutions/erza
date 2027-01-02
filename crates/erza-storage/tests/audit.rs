@@ -16,26 +16,37 @@ fn append_list_filter_limit_and_order() {
     let sid = s.create_session("erza", "t").unwrap();
     let first = s
         .append_audit_event(
-            &event("erza", "tool.call", "read_file", serde_json::json!({"n": 1}))
-                .session(sid.clone()),
+            &event(
+                "erza",
+                "tool.call",
+                "read_file",
+                serde_json::json!({"n": 1}),
+            )
+            .session(sid.clone()),
         )
         .unwrap();
     let second = s
         .append_audit_event(
-            &event("erza", "tool.call", "write_file", serde_json::json!({"n": 2}))
-                .session(sid.clone()),
+            &event(
+                "erza",
+                "tool.call",
+                "write_file",
+                serde_json::json!({"n": 2}),
+            )
+            .session(sid.clone()),
         )
         .unwrap();
     let third = s
-        .append_audit_event(
-            &event("erza", "approval.decision", "write_file", serde_json::json!({"approved": true})),
-        )
+        .append_audit_event(&event(
+            "erza",
+            "approval.decision",
+            "write_file",
+            serde_json::json!({"approved": true}),
+        ))
         .unwrap();
     assert!(first > 0 && second > first && third > second);
 
-    let all = s
-        .list_audit_log("erza", &AuditQuery::default())
-        .unwrap();
+    let all = s.list_audit_log("erza", &AuditQuery::default()).unwrap();
     assert_eq!(all.len(), 3);
     assert_eq!(all[0].id, third);
     assert_eq!(all[1].id, second);
@@ -91,9 +102,7 @@ fn append_list_filter_limit_and_order() {
         .unwrap();
     assert!(future_only.is_empty());
 
-    let other_profile = s
-        .list_audit_log("other", &AuditQuery::default())
-        .unwrap();
+    let other_profile = s.list_audit_log("other", &AuditQuery::default()).unwrap();
     assert!(other_profile.is_empty());
 }
 
@@ -101,13 +110,28 @@ fn append_list_filter_limit_and_order() {
 fn prune_only_removes_matching_profile_at_or_before_cutoff() {
     let s = storage();
     let a = s
-        .append_audit_event(&event("erza", "tool.call", "read_file", serde_json::json!({})))
+        .append_audit_event(&event(
+            "erza",
+            "tool.call",
+            "read_file",
+            serde_json::json!({}),
+        ))
         .unwrap();
     let b = s
-        .append_audit_event(&event("erza", "tool.call", "write_file", serde_json::json!({})))
+        .append_audit_event(&event(
+            "erza",
+            "tool.call",
+            "write_file",
+            serde_json::json!({}),
+        ))
         .unwrap();
-    s.append_audit_event(&event("other", "tool.call", "read_file", serde_json::json!({})))
-        .unwrap();
+    s.append_audit_event(&event(
+        "other",
+        "tool.call",
+        "read_file",
+        serde_json::json!({}),
+    ))
+    .unwrap();
 
     let removed = s.prune_audit_log("erza", i64::MAX).unwrap();
     assert_eq!(removed, 2);
@@ -115,9 +139,7 @@ fn prune_only_removes_matching_profile_at_or_before_cutoff() {
         .list_audit_log("erza", &AuditQuery::default())
         .unwrap()
         .is_empty());
-    let other = s
-        .list_audit_log("other", &AuditQuery::default())
-        .unwrap();
+    let other = s.list_audit_log("other", &AuditQuery::default()).unwrap();
     assert_eq!(other.len(), 1);
     assert_ne!(a, 0);
     assert!(b > a);
@@ -132,9 +154,7 @@ fn deleting_session_preserves_audit_rows() {
     )
     .unwrap();
     s.delete_session(&sid).unwrap();
-    let rows = s
-        .list_audit_log("erza", &AuditQuery::default())
-        .unwrap();
+    let rows = s.list_audit_log("erza", &AuditQuery::default()).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].session_id.as_deref(), Some(sid.as_str()));
 }

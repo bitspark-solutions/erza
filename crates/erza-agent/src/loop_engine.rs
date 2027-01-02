@@ -452,10 +452,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let ws = std::env::temp_dir().join(format!(
-            "erza-loop-audit-{}-{nanos}",
-            std::process::id()
-        ));
+        let ws =
+            std::env::temp_dir().join(format!("erza-loop-audit-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("note.txt"), "audit-marker").unwrap();
         let secret = "sk-1234567890abcdefghijklmnop";

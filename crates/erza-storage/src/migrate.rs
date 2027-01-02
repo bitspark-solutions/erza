@@ -604,10 +604,7 @@ fn copy_scheduled_jobs(
     })
 }
 
-fn copy_audit_log(
-    conn: &Connection,
-    tx: &mut postgres::Transaction<'_>,
-) -> Result<TableMigration> {
+fn copy_audit_log(conn: &Connection, tx: &mut postgres::Transaction<'_>) -> Result<TableMigration> {
     if !sqlite_table_exists(conn, "audit_log")? {
         return Ok(TableMigration {
             table: "audit_log",
@@ -639,7 +636,8 @@ fn copy_audit_log(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sqlite_err)?;
     let mut inserted = 0u64;
-    for (id, profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at) in &rows
+    for (id, profile_id, session_id, event_type, tool_name, call_id, detail_json, created_at) in
+        &rows
     {
         inserted += tx
             .execute(

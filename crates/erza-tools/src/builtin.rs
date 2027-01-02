@@ -521,9 +521,7 @@ impl Tool for RunCommand {
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return ToolOutput::error(format!(
-                    "cannot start '{command}' via '{program}': {e}"
-                ));
+                return ToolOutput::error(format!("cannot start '{command}' via '{program}': {e}"));
             }
         };
         match tokio::time::timeout(
@@ -749,7 +747,10 @@ mod tests {
         assert_eq!(SandboxMode::parse("firejail"), None);
         assert_eq!(SandboxMode::None.as_str(), "none");
         assert_eq!(SandboxMode::Bwrap.as_str(), "bwrap");
-        assert_eq!(ToolContext::new(PathBuf::from("."), true).sandbox, SandboxMode::None);
+        assert_eq!(
+            ToolContext::new(PathBuf::from("."), true).sandbox,
+            SandboxMode::None
+        );
     }
 
     #[test]
@@ -758,8 +759,7 @@ mod tests {
         let cwd = ws.join("sub");
         let argv = vec!["--version".to_string(), "x y".to_string()];
 
-        let (program, args) =
-            build_invocation(SandboxMode::None, &ws, &cwd, "git", &argv).unwrap();
+        let (program, args) = build_invocation(SandboxMode::None, &ws, &cwd, "git", &argv).unwrap();
         assert_eq!(program, "git");
         assert_eq!(args, argv);
 

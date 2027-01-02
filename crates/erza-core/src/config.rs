@@ -650,7 +650,10 @@ mod tests {
         let mut cfg = Config::default_for(PathBuf::from("data"));
         cfg.runtime.audit_retention_days = 0;
         let err = cfg.validate().expect_err("0 retention days must fail");
-        assert!(err.to_string().contains("audit_retention_days"), "err: {err}");
+        assert!(
+            err.to_string().contains("audit_retention_days"),
+            "err: {err}"
+        );
     }
 
     #[test]

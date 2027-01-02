@@ -24,16 +24,11 @@ pub enum Permission {
 
 /// OS-level shell sandbox mode for `run_command` (Phase 7). `Bwrap` wraps the
 /// command with bubblewrap on Linux and fails closed elsewhere/unavailable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxMode {
+    #[default]
     None,
     Bwrap,
-}
-
-impl Default for SandboxMode {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl SandboxMode {

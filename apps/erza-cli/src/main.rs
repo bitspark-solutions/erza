@@ -4,6 +4,7 @@
 mod approvals;
 
 use anyhow::{anyhow, Context, Result};
+use approvals::{ApprovalQueue, QueueApprover};
 use clap::{Parser, Subcommand};
 use erza_agent::{
     discover_skills, erza_system_instructions, AgentError, AgentLoop, ContextBuilder,
@@ -12,7 +13,6 @@ use erza_core::{Config, StreamEvent};
 use erza_storage::{
     migrate_sqlite_to_postgres, AuditQuery, PostgresStorage, RunTurnClaim, SqliteStorage, Storage,
 };
-use approvals::{ApprovalQueue, QueueApprover};
 use erza_tools::{default_registry, Approver, SandboxMode, ToolContext};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1307,9 +1307,7 @@ async fn cmd_daemon(
     cfg.validate().map_err(|e| anyhow!(e))?;
     init_tracing(&cfg);
     let storage = open_storage(&cfg)?;
-    let approvals = Arc::new(ApprovalQueue::new(
-        cfg.runtime.daemon_approval_timeout_secs,
-    ));
+    let approvals = Arc::new(ApprovalQueue::new(cfg.runtime.daemon_approval_timeout_secs));
     let agent = Arc::new(build_agent_with_tool_context(
         &cfg,
         storage.clone(),
@@ -1820,10 +1818,7 @@ fn cmd_audit(config_path: Option<&Path>, action: AuditAction) -> Result<()> {
                 .list_audit_log(&cfg.agent.profile_id, &query)
                 .map_err(|e| anyhow!(e))?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&rows).map_err(|e| anyhow!(e))?
-                );
+                println!("{}", serde_json::to_string(&rows).map_err(|e| anyhow!(e))?);
             } else if rows.is_empty() {
                 println!("no audit events");
             } else {

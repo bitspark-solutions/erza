@@ -53,10 +53,7 @@ impl ApprovalQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn list_pending(&self) -> Vec<PendingApproval> {

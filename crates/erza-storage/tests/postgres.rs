@@ -645,9 +645,7 @@ fn migration_copies_all_tables_and_is_idempotent() {
             .len(),
         1
     );
-    let migrated_audit = s2
-        .list_audit_log("erza", &AuditQuery::default())
-        .unwrap();
+    let migrated_audit = s2.list_audit_log("erza", &AuditQuery::default()).unwrap();
     assert_eq!(migrated_audit.len(), 1);
     assert_eq!(migrated_audit[0].tool_name.as_deref(), Some("read_file"));
     // Migrated run_turn results replay on Postgres.
