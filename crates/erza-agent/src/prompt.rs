@@ -74,6 +74,7 @@ pub fn erza_system_instructions() -> String {
     )
 }
 
+#[derive(Clone)]
 pub struct ContextBuilder {
     /// Stable system instructions (base + built-in Erza identity).
     pub system_instructions: String,

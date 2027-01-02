@@ -254,9 +254,12 @@ impl AgentLoop {
             for call in &assistant_msg.tool_calls {
                 self.check_cancelled(&cancel)?;
                 tracing::info!(tool = %call.name, call_id = %call.id, "executing tool");
+                let mut call_ctx = self.tool_ctx.clone();
+                call_ctx.current_session_id = Some(session_id.to_string());
+                call_ctx.cancel = cancel.clone();
                 let out = self
                     .registry
-                    .dispatch(&call.name, &call.arguments, &self.tool_ctx)
+                    .dispatch(&call.name, &call.arguments, &call_ctx)
                     .await;
                 tool_calls_made += 1;
                 let _ = self

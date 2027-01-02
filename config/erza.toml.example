@@ -37,6 +37,9 @@ daemon_approval_timeout_secs = 60
 # OS-level shell sandbox for run_command: "none" (default) or "bwrap"
 # (bubblewrap on Linux; fails closed when bwrap is unavailable/unsupported).
 shell_sandbox = "none"
+# Subagent delegation caps (Phase 11); per-call budgets are clamped to these.
+subagent_max_turns = 4
+subagent_max_tool_calls = 8
 
 [logging]
 level = "info"

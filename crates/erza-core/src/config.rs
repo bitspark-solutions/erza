@@ -113,10 +113,24 @@ pub struct RuntimeConfig {
     /// (bubblewrap on Linux; fails closed when unavailable/unsupported).
     #[serde(default = "default_shell_sandbox")]
     pub shell_sandbox: String,
+    /// Subagent turn budget cap (Phase 11). Must be >= 1.
+    #[serde(default = "default_subagent_max_turns")]
+    pub subagent_max_turns: usize,
+    /// Subagent tool-call budget cap (Phase 11). Must be >= 1.
+    #[serde(default = "default_subagent_max_tool_calls")]
+    pub subagent_max_tool_calls: usize,
 }
 
 fn default_shell_sandbox() -> String {
     "none".to_string()
+}
+
+fn default_subagent_max_turns() -> usize {
+    4
+}
+
+fn default_subagent_max_tool_calls() -> usize {
+    8
 }
 
 fn default_audit_retention_days() -> u64 {
@@ -300,6 +314,8 @@ impl Config {
                 audit_retention_days: default_audit_retention_days(),
                 daemon_approval_timeout_secs: default_daemon_approval_timeout_secs(),
                 shell_sandbox: default_shell_sandbox(),
+                subagent_max_turns: default_subagent_max_turns(),
+                subagent_max_tool_calls: default_subagent_max_tool_calls(),
             },
             logging: LoggingConfig::default(),
             collab: CollabConfig::default(),
@@ -456,6 +472,16 @@ impl Config {
                 self.runtime.shell_sandbox
             )));
         }
+        if self.runtime.subagent_max_turns == 0 {
+            return Err(CoreError::Config(
+                "runtime.subagent_max_turns must be >= 1".into(),
+            ));
+        }
+        if self.runtime.subagent_max_tool_calls == 0 {
+            return Err(CoreError::Config(
+                "runtime.subagent_max_tool_calls must be >= 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -494,7 +520,7 @@ impl Config {
     /// Human-readable config dump with secrets redacted (safe for `doctor`/`config show`).
     pub fn redacted_summary(&self) -> String {
         format!(
-            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={} daemon_approval_timeout={} shell_sandbox={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
+            "agent: {} ({})\nprovider: {} model={} base_url={} api_key_env={} api_key_present={}\nworkspace: {}\ndata_dir: {}\nallow_write_tools: {} approval_mode={} allowed_tools=[{}] denied_tools=[{}] audit_retention_days={} daemon_addr={} daemon_auth={} daemon_max_body={} daemon_max_prompt_chars={} daemon_max_concurrent={} daemon_approval_timeout={} shell_sandbox={} subagent_max_turns={} subagent_max_tool_calls={}\nmax_turns: {} streaming: {} prompt_caching={} memory_search={} collab_dry_run={}",
             self.agent.name,
             self.agent.profile_id,
             self.provider.name,
@@ -516,6 +542,8 @@ impl Config {
             self.runtime.daemon_max_concurrent_runs,
             self.runtime.daemon_approval_timeout_secs,
             self.runtime.shell_sandbox,
+            self.runtime.subagent_max_turns,
+            self.runtime.subagent_max_tool_calls,
             self.runtime.max_turns,
             self.provider.streaming,
             self.provider.prompt_caching,
@@ -717,6 +745,47 @@ mod tests {
         cfg.runtime.shell_sandbox = "firejail".into();
         let err = cfg.validate().expect_err("invalid sandbox must fail");
         assert!(err.to_string().contains("shell_sandbox"), "err: {err}");
+    }
+
+    #[test]
+    fn subagent_limits_default_parse_and_validate() {
+        let minimal = r#"
+            [agent]
+            name = "Erza"
+            profile_id = "erza"
+            [provider]
+            name = "mock"
+            base_url = ""
+            model = "mock-model"
+            [runtime]
+            data_dir = "data"
+            workspace = "ws"
+        "#;
+        let cfg: Config = toml::from_str(minimal).expect("parse minimal");
+        assert_eq!(cfg.runtime.subagent_max_turns, 4);
+        assert_eq!(cfg.runtime.subagent_max_tool_calls, 8);
+        assert!(cfg.redacted_summary().contains("subagent_max_turns=4"));
+
+        let custom = minimal.replace(
+            "workspace = \"ws\"",
+            "workspace = \"ws\"\nsubagent_max_turns = 2\nsubagent_max_tool_calls = 3",
+        );
+        let cfg: Config = toml::from_str(&custom).expect("parse custom");
+        assert_eq!(cfg.runtime.subagent_max_turns, 2);
+        assert_eq!(cfg.runtime.subagent_max_tool_calls, 3);
+
+        let mut cfg = Config::default_for(PathBuf::from("data"));
+        cfg.runtime.subagent_max_turns = 0;
+        let err = cfg.validate().expect_err("0 subagent turns must fail");
+        assert!(err.to_string().contains("subagent_max_turns"), "err: {err}");
+
+        cfg.runtime.subagent_max_turns = 4;
+        cfg.runtime.subagent_max_tool_calls = 0;
+        let err = cfg.validate().expect_err("0 subagent tool calls must fail");
+        assert!(
+            err.to_string().contains("subagent_max_tool_calls"),
+            "err: {err}"
+        );
     }
 
     #[test]
