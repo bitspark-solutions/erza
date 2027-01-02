@@ -1,7 +1,7 @@
 # Erza — AGENTS.md
 
 Rust workspace (edition 2021, `rust-toolchain.toml` `stable`, Docker builder `rust:1-bookworm`): Tokio 1, Axum 0.8 loopback daemon + Clap 4 `erza` CLI, `rusqlite` 0.32 SQLite (schema v3, FTS5) or sync `postgres` 0.19, reqwest 0.12 OpenAI-compatible LLM. Plus `apps/erza-ui` (`eframe` `=0.34.3` Windows desktop) and a Go 1.22 Temporal bridge (`deploy/temporal/go-worker`, Temporal SDK v1.26.1).
-Status (2027-01-02): Phases 0–10 and 13 complete in code/tests; Phase 11 partially done (scheduler only, rest owner-scoped); Phase 12 scale-out in progress (`docs/roadmap.md`, `docs/scale-out-plan.md`).
+Status (2027-01-02): Phases 0–10 and 13 complete in code/tests; Phase 11 partially done (scheduler + subagents done; MCP client/plugins/browser/multi-profile UX owner-scoped); Phase 12 scale-out in progress (`docs/roadmap.md`, `docs/scale-out-plan.md`).
 
 ## Commands (build / test / lint)
 
@@ -87,7 +87,7 @@ Graph `erza` is live (1520 nodes, built fresh after the origin/main pull to `e83
 - `crates/erza-llm` — `LlmProvider` trait, `openai_compat.rs` (SSE streaming), `mock.rs` offline provider.
 - `crates/erza-tools` — tool registry/dispatch/permissions (`registry.rs`), workspace-jailed file tools + `run_command` + bwrap (`builtin.rs`).
 - `crates/erza-storage` — `Storage` trait, `SqliteStorage` (`db.rs`, schema v3), `PostgresStorage` (`postgres.rs`), `audit.rs`, `outbox.rs`, `schedules.rs`, `run_turns.rs` idempotency, `memory.rs` (FTS5 + local TF-IDF), `migrate.rs` (SQLite→PG copy).
-- `crates/erza-agent` — `loop_engine.rs` (turn/tool loop + cancellation), `prompt.rs` (layered prompt; Erza identity compiled in), `skills.rs`.
+- `crates/erza-agent` — `loop_engine.rs` (turn/tool loop + cancellation), `subagent.rs` (`AgentSubagentRunner` child sessions/tool narrowing/budgets/audit), `prompt.rs` (layered prompt; Erza identity compiled in), `skills.rs`.
 - `apps/erza-cli` — `erza` binary (`main.rs` CLI + daemon HTTP routes; `approvals.rs` daemon approval queue) + integration tests in `tests/`.
 - `apps/erza-ui` — native Windows desktop console (`eframe`, Aurora chrome, headless CLI fallback). Distinct from `ui/`, a static HTML/JS animation scaffold.
 - `deploy/temporal/go-worker` — Go Temporal bridge (`workflows/`, `activities/`, `internal/config`, `cmd/{worker,start,signal,query}`); `deploy/temporal/docker-compose.yml` spike.
@@ -125,7 +125,7 @@ Graph `erza` is live (1520 nodes, built fresh after the origin/main pull to `e83
 ## Security & boundaries
 
 - **Always:** keep daemon bound to loopback with `x-erza-token` auth on all non-`/health` routes; keep `approval_mode = "deny"` and `allow_write_tools = false` on the VPS profile unless owner changes them; preserve workspace jail, secret-file blocking, and redaction; reference keys by env var name in config; use `sops -d` (not `sops exec-env` — sops 3.13.3 fails with trailing args) and run `sops` in a directory matching `.sops.yaml` discovery; keep image runs non-root and image tags sha-pinned (`ghcr.io/bitspark-solutions/erza:<git-sha>`, never `:latest`).
-- **Ask first:** any push/merge to `main` (auto-deploys production) or manual run of `scripts/deploy-docker.sh` / `systemctl restart erza-docker.service`; enabling write/shell tools, `approval_mode="prompt"` or `shell_sandbox="bwrap"` on VPS (bwrap user-namespace support unverified on VPS); setting `collab.dry_run = false` or adding live integration tokens (owner activation order: Sana first, ClickUp/GitHub deferred); building Phase 11 items (MCP client, plugins, subagents, browser — needs owner scope decision); applying k8s manifests (P12.2 cluster apply still unverified) or provisioning Temporal/Kafka/Qdrant on this RAM-constrained VPS.
+- **Ask first:** any push/merge to `main` (auto-deploys production) or manual run of `scripts/deploy-docker.sh` / `systemctl restart erza-docker.service`; enabling write/shell tools, `approval_mode="prompt"` or `shell_sandbox="bwrap"` on VPS (bwrap user-namespace support unverified on VPS); setting `collab.dry_run = false` or adding live integration tokens (owner activation order: Sana first, ClickUp/GitHub deferred); building remaining Phase 11 items (MCP client, plugins, browser — needs owner scope decision); applying k8s manifests (P12.2 cluster apply still unverified) or provisioning Temporal/Kafka/Qdrant on this RAM-constrained VPS.
 - **Never:** read, print, or commit `secrets.env`, `.env`, `erza-age-key.txt`, `*age-key*.txt`, age keys, or the values inside `secrets.enc.env`; commit plaintext secrets into `config.toml` or tests; bind daemon to `0.0.0.0` or publish port `4319`; point `POSTGRES_URL` tests at any non-disposable database; ship `erza-ui` in the Linux image (`ci.yml` smoke test asserts absence); run `deploy/temporal/docker-compose.yml` on this VPS; modify/restart Sana's `hermes-gateway.service` or the KIRI engine; store secrets in mem0, graphify, worklogs, or Notion.
 
 ## Live deployment & health
