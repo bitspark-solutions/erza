@@ -409,6 +409,38 @@ fn daemon_access_log_writes_structured_request_line() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+fn drain_http_request(stream: &mut TcpStream) {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                if let Some(rel) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers_end = rel + 4;
+                    let headers = String::from_utf8_lossy(&data[..headers_end]).to_lowercase();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while data.len() < headers_end + content_len {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => data.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn spawn_slow_openai_server(
     delay: Duration,
 ) -> (
@@ -422,8 +454,7 @@ fn spawn_slow_openai_server(
     let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept provider request");
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf);
+        drain_http_request(&mut stream);
         tx.send(()).ok();
         std::thread::sleep(delay);
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"slow ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
@@ -510,8 +541,7 @@ fn spawn_stalled_openai_server() -> (
     let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept provider request");
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf);
+        drain_http_request(&mut stream);
         seen_tx.send(()).ok();
         let _ = stop_rx.recv_timeout(Duration::from_secs(10));
         let _ = stream.write_all(
