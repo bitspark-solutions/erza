@@ -300,6 +300,17 @@ fn daemon_prompt_approval_queue_deny_then_approve() {
         Some(&serde_json::json!({"approved": true})),
     );
     assert_eq!(status, 401, "unauth approval resolve must return 401");
+    // Auth must run before body extraction: missing/malformed body still 401.
+    let (status, _) = api(port, "POST", "/approvals/unknown", None, None);
+    assert_eq!(
+        status, 401,
+        "unauth malformed approval resolve must return 401, not 4xx body error"
+    );
+    let (status, _) = api(port, "POST", "/run", None, None);
+    assert_eq!(
+        status, 401,
+        "unauth malformed /run must return 401, not 4xx body error"
+    );
 
     // First run: operator denies -> tool denied, file not created.
     let req = run_request("WRITE_DEMO approve me", "test-token-123");

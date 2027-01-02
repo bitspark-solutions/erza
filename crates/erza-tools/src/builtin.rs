@@ -501,11 +501,10 @@ impl Tool for RunCommand {
             .unwrap_or(60)
             .clamp(1, 300);
 
-        let (program, proc_args) =
-            match build_invocation(ctx.sandbox, &ctx.workspace, &cwd, command, &argv) {
-                Ok(v) => v,
-                Err(e) => return ToolOutput::error(e),
-            };
+        let (program, proc_args) = match command_invocation(ctx, &cwd, command, &argv) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&proc_args)
             .current_dir(&cwd)
@@ -591,6 +590,23 @@ fn build_invocation(
             args.extend(argv.iter().cloned());
             Ok(("bwrap".to_string(), args))
         }
+    }
+}
+
+/// Build a shell invocation for the context. For `bwrap`, canonicalize the
+/// workspace first so relative/symlinked workspace paths bind to the same
+/// absolute path that `--chdir` uses.
+fn command_invocation(
+    ctx: &ToolContext,
+    cwd: &Path,
+    command: &str,
+    argv: &[String],
+) -> std::result::Result<(String, Vec<String>), String> {
+    if matches!(ctx.sandbox, SandboxMode::Bwrap) {
+        let workspace = canonical_workspace(ctx).map_err(|e| e.content)?;
+        build_invocation(ctx.sandbox, &workspace, cwd, command, argv)
+    } else {
+        build_invocation(ctx.sandbox, &ctx.workspace, cwd, command, argv)
     }
 }
 
@@ -789,6 +805,42 @@ mod tests {
             let err = result.expect_err("bwrap must fail closed off Linux");
             assert!(err.contains("bwrap") && err.contains("Linux"), "err: {err}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_invocation_uses_canonical_workspace_for_relative_and_symlink_paths() {
+        use std::os::unix::fs::symlink;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cwd = std::env::current_dir().unwrap();
+        let base = cwd
+            .join("target")
+            .join(format!("erza-bwrap-ws-{}-{nanos}", std::process::id()));
+        let real = base.join("real");
+        let sub = real.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let rel = base.strip_prefix(&cwd).unwrap().join("real");
+        let ctx = ToolContext::new(rel, true).with_sandbox(SandboxMode::Bwrap);
+        let argv = vec!["--version".to_string()];
+        let (program, args) = command_invocation(&ctx, &sub, "git", &argv).unwrap();
+        assert_eq!(program, "bwrap");
+        let expected = std::fs::canonicalize(&real)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let bind = args.iter().position(|a| a == "--bind").unwrap();
+        assert_eq!(&args[bind..bind + 3], ["--bind", &expected, &expected]);
+
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        let ctx2 = ToolContext::new(link, true).with_sandbox(SandboxMode::Bwrap);
+        let (_, args2) = command_invocation(&ctx2, &sub, "git", &argv).unwrap();
+        let bind2 = args2.iter().position(|a| a == "--bind").unwrap();
+        assert_eq!(&args2[bind2..bind2 + 3], ["--bind", &expected, &expected]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

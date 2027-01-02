@@ -7,6 +7,7 @@ use erza_storage::{NewAuditEvent, Storage};
 use erza_tools::Approver;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -35,6 +36,22 @@ struct PendingEntry {
 pub struct ApprovalQueue {
     timeout_secs: u64,
     pending: Mutex<HashMap<String, PendingEntry>>,
+    closed: AtomicBool,
+}
+
+struct PendingGuard<'a> {
+    queue: &'a ApprovalQueue,
+    id: String,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.queue
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 fn unix_now_secs() -> i64 {
@@ -49,6 +66,7 @@ impl ApprovalQueue {
         Self {
             timeout_secs,
             pending: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -68,6 +86,9 @@ impl ApprovalQueue {
     }
 
     async fn request(&self, tool: &str, summary: &str) -> ApprovalOutcome {
+        if self.closed.load(Ordering::SeqCst) {
+            return ApprovalOutcome::Denied;
+        }
         let now = unix_now_secs();
         let timeout_secs = self.timeout_secs.max(1);
         let expires_at = now.saturating_add(timeout_secs.min(i64::MAX as u64) as i64);
@@ -90,17 +111,21 @@ impl ApprovalQueue {
                 },
             );
         }
-        let outcome = match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+        // Clean up on every exit path, including dropping/cancelling this
+        // future while it awaits the decision.
+        let _guard = PendingGuard {
+            queue: self,
+            id: id.clone(),
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            return ApprovalOutcome::Denied;
+        }
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
             Ok(Ok(true)) => ApprovalOutcome::Approved,
             Ok(Ok(false)) => ApprovalOutcome::Denied,
             Ok(Err(_)) => ApprovalOutcome::Denied,
             Err(_) => ApprovalOutcome::TimedOut,
-        };
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        outcome
+        }
     }
 
     pub fn resolve(&self, id: &str, approved: bool) -> bool {
@@ -122,6 +147,7 @@ impl ApprovalQueue {
     }
 
     pub fn deny_all(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let entries: Vec<PendingEntry> = self
             .pending
             .lock()
@@ -236,6 +262,32 @@ mod tests {
         queue.deny_all();
         assert_eq!(h.await.unwrap(), ApprovalOutcome::Denied);
         assert!(queue.list_pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_dropping_pending_request_removes_entry() {
+        let queue = Arc::new(ApprovalQueue::new(60));
+        let q1 = queue.clone();
+        let h = tokio::spawn(async move { q1.request("write_file", "{}").await });
+        wait_for_pending(&queue).await;
+        h.abort();
+        let _ = h.await;
+        assert_eq!(queue.len(), 0, "cancelled request must not leak pending");
+        assert!(queue.list_pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_deny_all_closes_queue_for_new_requests() {
+        let queue = ApprovalQueue::new(5);
+        queue.deny_all();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            queue.request("write_file", "{}"),
+        )
+        .await
+        .expect("closed queue must deny immediately without waiting for timeout");
+        assert_eq!(outcome, ApprovalOutcome::Denied);
+        assert_eq!(queue.len(), 0);
     }
 
     #[tokio::test]

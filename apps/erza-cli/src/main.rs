@@ -5,6 +5,7 @@ mod approvals;
 
 use anyhow::{anyhow, Context, Result};
 use approvals::{ApprovalQueue, QueueApprover};
+use axum::response::IntoResponse;
 use clap::{Parser, Subcommand};
 use erza_agent::{
     discover_skills, erza_system_instructions, AgentError, AgentLoop, ContextBuilder,
@@ -929,6 +930,26 @@ fn is_authorized(state: &DaemonState, headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
+/// Auth middleware: every route except `/health` requires the token before
+/// handler extractors run (so unauthorized malformed bodies still get 401).
+async fn require_auth(
+    axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    if !is_authorized(&s, req.headers()) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::response::Json(serde_json::json!({"error": "invalid or missing x-erza-token"})),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 async fn health(axum::extract::State(s): axum::extract::State<Arc<DaemonState>>) -> ApiResult {
     let sessions = s
         .storage
@@ -957,14 +978,7 @@ async fn health(axum::extract::State(s): axum::extract::State<Arc<DaemonState>>)
 
 async fn list_approvals_handler(
     axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
-    headers: axum::http::HeaderMap,
 ) -> ApiResult {
-    if !is_authorized(&s, &headers) {
-        return json_err(
-            axum::http::StatusCode::UNAUTHORIZED,
-            "invalid or missing x-erza-token",
-        );
-    }
     let approvals = s.approvals.list_pending();
     (
         axum::http::StatusCode::OK,
@@ -980,15 +994,8 @@ struct ApprovalDecisionRequest {
 async fn resolve_approval_handler(
     axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    headers: axum::http::HeaderMap,
     axum::response::Json(req): axum::response::Json<ApprovalDecisionRequest>,
 ) -> ApiResult {
-    if !is_authorized(&s, &headers) {
-        return json_err(
-            axum::http::StatusCode::UNAUTHORIZED,
-            "invalid or missing x-erza-token",
-        );
-    }
     if s.approvals.resolve(&id, req.approved) {
         (
             axum::http::StatusCode::OK,
@@ -1007,14 +1014,7 @@ async fn resolve_approval_handler(
 
 async fn list_sessions_handler(
     axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
-    headers: axum::http::HeaderMap,
 ) -> ApiResult {
-    if !is_authorized(&s, &headers) {
-        return json_err(
-            axum::http::StatusCode::UNAUTHORIZED,
-            "invalid or missing x-erza-token",
-        );
-    }
     match s.storage.list_sessions(&s.cfg.agent.profile_id) {
         Ok(list) => (
             axum::http::StatusCode::OK,
@@ -1037,14 +1037,7 @@ async fn list_sessions_handler(
 async fn get_messages_handler(
     axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
     axum::extract::Path(session_id): axum::extract::Path<String>,
-    headers: axum::http::HeaderMap,
 ) -> ApiResult {
-    if !is_authorized(&s, &headers) {
-        return json_err(
-            axum::http::StatusCode::UNAUTHORIZED,
-            "invalid or missing x-erza-token",
-        );
-    }
     match s
         .storage
         .session_in_profile(&s.cfg.agent.profile_id, &session_id)
@@ -1080,15 +1073,8 @@ async fn get_messages_handler(
 
 async fn run_prompt_handler(
     axum::extract::State(s): axum::extract::State<Arc<DaemonState>>,
-    headers: axum::http::HeaderMap,
     axum::response::Json(req): axum::response::Json<RunRequest>,
 ) -> ApiResult {
-    if !is_authorized(&s, &headers) {
-        return json_err(
-            axum::http::StatusCode::UNAUTHORIZED,
-            "invalid or missing x-erza-token",
-        );
-    }
     if req.prompt.trim().is_empty() {
         return json_err(axum::http::StatusCode::BAD_REQUEST, "prompt is empty");
     }
@@ -1357,9 +1343,14 @@ async fn cmd_daemon(
             "/approvals/{id}",
             axum::routing::post(resolve_approval_handler),
         )
-        // Phase 9 hardening: body-size ceiling + access logging.
+        // Phase 9 hardening: body-size ceiling + access logging; token auth
+        // runs before handlers/extractors for every non-/health route.
         .layer(axum::extract::DefaultBodyLimit::max(
             cfg.runtime.daemon_max_body_bytes,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
         ))
         .layer(axum::middleware::from_fn(access_log))
         .with_state(state);
