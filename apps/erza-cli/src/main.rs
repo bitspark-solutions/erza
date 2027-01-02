@@ -268,8 +268,18 @@ enum SkillsAction {
     List,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(run_cli());
+    // tokio stdin() blocking reads are uninterruptible: bound runtime drain on exit so
+    // an idle SIGINT never hangs joining parked stdin reader threads.
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    result
+}
+
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => {
@@ -1414,9 +1424,12 @@ async fn cmd_daemon(
 }
 
 fn init_tracing(cfg: &Config) {
+    use std::io::IsTerminal as _;
     let filter = std::env::var("ERZA_LOG").unwrap_or_else(|_| cfg.logging.level.clone());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        // ANSI escapes split field tokens (method\x1b..=) in redirected log files; keep ANSI on TTYs only.
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .try_init();
 }
